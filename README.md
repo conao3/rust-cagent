@@ -1,4 +1,12 @@
-# cagent
+<p align="center"><img src="docs/assets/banner.png" alt="cagent: Run Claude and Codex sessions from the command line or Telegram" width="880"></p>
+
+<p align="center"><strong>Run Claude and Codex sessions from the command line or Telegram</strong></p>
+
+<p align="center"><a href="https://github.com/conao3/rust-cagent/actions/workflows/ci.yml"><img src="https://github.com/conao3/rust-cagent/actions/workflows/ci.yml/badge.svg?branch=master" alt="CI"></a> <a href="https://github.com/conao3/rust-cagent/releases"><img src="https://img.shields.io/github/v/tag/conao3/rust-cagent" alt="Latest tag"></a> <a href="https://github.com/conao3/rust-cagent/stargazers"><img src="https://img.shields.io/github/stars/conao3/rust-cagent?style=flat" alt="GitHub stars"></a></p>
+
+<p align="center"><a href="#requirements">Requirements</a> | <a href="#build">Build</a> | <a href="#usage">Usage</a> | <a href="#telegram-integration">Telegram integration</a> | <a href="#cron-jobs">Cron jobs</a></p>
+
+<h1>cagent</h1>
 
 `cagent` is a local session manager for Claude/Codex with CLI and Telegram interfaces.
 
