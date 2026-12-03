@@ -10,6 +10,8 @@
 
 `cagent` is a local session manager for Claude/Codex with CLI and Telegram interfaces.
 
+The name `cagent` contracts `CLI` and `agent`.
+
 ## Requirements
 
 - Rust (Cargo)
