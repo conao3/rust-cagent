@@ -66,6 +66,7 @@ The server runs each session as `cagent session run-session --agent <agent> --se
 
 ```bash
 cagent session list-sessions
+cagent session inspect-session --session-id <session_id>
 cagent session attach-session --session-id <session_id>
 cagent session send-prompt --session-id <session_id> --prompt "hello"
 echo "hello" | cagent session send-prompt --session-id <session_id> --prompt file:///dev/stdin
@@ -74,6 +75,21 @@ cagent session prune-sessions
 ```
 
 `attach-session` streams the session's messages as JSON lines (one per message, as the agent emits them) and forwards standard input to the session until interrupted.
+
+`inspect-session` reads local metadata without contacting the server or cleaning up state. It reports
+`Running`, `Stale`, `MissingMetadata`, or `InvalidMetadata`, and exits 254 for an unknown session.
+`Running` means the recorded PID exists; it is not an agent health check. Set
+`CAGENT_SESSION_DIR` to use a different session directory (default `/tmp/cagent/session`).
+Use the same absolute directory for the server and CLI commands.
+
+To validate a create request without starting a worker, add `--dry-run`:
+
+```bash
+cagent session create-session --agent codex --session-id example --dry-run
+```
+
+The summary does not print the prompt, agent executable, or configuration path.
+If you omit `--session-id`, the summary reports `null` and no ID is allocated.
 
 ## Telegram integration
 
@@ -90,7 +106,15 @@ token = "<BOT_TOKEN>"
 # working_dir = "/path/to/workdir"
 ```
 
-Telegram responses are served by `cagent server start-server`.
+Telegram responses are served by `cagent server start-server`. The bot uses long polling;
+if a webhook is configured, remove it before starting cagent. cagent does not change your
+webhook configuration. It retries transient webhook-check failures up to twice and does not log
+raw Telegram responses or received text. Polling retries follow Telegram's retry delays.
+
+Local chat and topic mappings are saved to
+`${XDG_STATE_HOME:-~/.local/state}/cagent/telegram-mapping.json`. The file holds chat,
+topic, and session IDs, not messages or the bot token. A damaged file is not overwritten;
+move it aside before restarting if you no longer need the contents.
 
 ## Cron jobs
 

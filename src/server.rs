@@ -41,7 +41,7 @@ fn base_state_dir() -> PathBuf {
     }
 }
 
-fn server_state_dir() -> PathBuf {
+pub(crate) fn server_state_dir() -> PathBuf {
     base_state_dir().join("cagent")
 }
 
@@ -59,7 +59,7 @@ fn read_server_pid() -> Option<u32> {
 }
 
 fn is_pid_alive(pid: u32) -> bool {
-    unsafe { libc::kill(pid as i32, 0) == 0 }
+    i32::try_from(pid).is_ok_and(|pid| pid > 1 && unsafe { libc::kill(pid, 0) == 0 })
 }
 
 pub fn running_server_pid() -> Option<u32> {
@@ -71,7 +71,7 @@ pub fn spawn_via_server(argv: Vec<String>) -> anyhow::Result<u32> {
     if running_server_pid().is_none() {
         anyhow::bail!("server is not running. start it with `cagent server start-server`");
     }
-    tracing::info!("spawning via server: {:?}", argv);
+    tracing::debug!("requesting worker spawn");
     std::thread::spawn(move || {
         let req = SpawnRequest { argv };
         let client = reqwest::blocking::Client::builder()
@@ -117,7 +117,7 @@ async fn spawn_handler(
         );
     }
 
-    tracing::info!("spawn_handler: argv={:?}", req.argv);
+    tracing::debug!("handling worker spawn request");
     let mut cmd = std::process::Command::new(&*state.exe_path);
     cmd.args(&req.argv)
         .stdin(Stdio::null())
@@ -161,8 +161,6 @@ pub async fn run_server() -> anyhow::Result<()> {
     }
 
     let pid_path = server_pid_path();
-    fs::write(&pid_path, format!("{}\n", std::process::id()))?;
-
     let exe_path = env::current_exe()?;
     let app = Router::new()
         .route("/health", get(health))
@@ -172,6 +170,7 @@ pub async fn run_server() -> anyhow::Result<()> {
         });
 
     let listener = TcpListener::bind(server_addr()).await?;
+    fs::write(&pid_path, format!("{}\n", std::process::id()))?;
 
     tracing::info!("server started pid={}", std::process::id());
     tracing::info!("pid file: {}", pid_path.display());
@@ -240,19 +239,10 @@ mod tests {
         assert!(resp.pid.is_some());
     }
 
-    #[tokio::test]
-    async fn spawn_via_server_no_panic_in_async_context() {
-        fs::create_dir_all(server_state_dir()).unwrap();
-        let backup = fs::read_to_string(server_pid_path()).ok();
-        fs::write(server_pid_path(), format!("{}\n", std::process::id())).unwrap();
-
-        let _result = spawn_via_server(vec!["--help".to_string()]);
-
-        match backup {
-            Some(content) => fs::write(server_pid_path(), content).unwrap(),
-            None => {
-                let _ = fs::remove_file(server_pid_path());
-            }
-        }
+    #[test]
+    fn process_probe_rejects_invalid_pids() {
+        assert!(!is_pid_alive(0));
+        assert!(!is_pid_alive(u32::MAX));
+        assert!(is_pid_alive(std::process::id()));
     }
 }

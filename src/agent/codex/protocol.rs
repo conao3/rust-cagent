@@ -26,7 +26,6 @@ pub struct JsonRpcError {
 #[derive(Debug, Deserialize)]
 pub struct JsonRpcErrorDetail {
     pub code: i64,
-    pub message: String,
 }
 
 #[derive(Debug, Serialize)]

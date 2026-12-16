@@ -47,7 +47,9 @@ The communication layer adapts Telegram I/O to session message channels.
   - `session_id = "{chat_id}:{message_thread_id_or_0}"`
 - Sends user text to session input FIFO.
 - Reads agent outputs from session output FIFO and sends them back to Telegram.
-- Manages conversation-to-session mapping persistence.
+- Saves conversation-to-session mappings as sorted JSON entries under cagent's state directory.
+- Uses long polling without deleting an existing webhook. The read-only webhook check
+  retries transient failures up to twice, and request diagnostics omit raw payloads.
 
 ### Session Transport Contract
 
@@ -55,6 +57,10 @@ For each session, communication uses named pipes under:
 
 - `/tmp/cagent/session/{session_id}/message_send.fifo`
 - `/tmp/cagent/session/{session_id}/message_receive.fifo`
+
+An absolute `CAGENT_SESSION_DIR` overrides the default session root. The server and CLI must
+use the same setting. Metadata is replaced atomically once the worker records its PID and
+working directory.
 
 Direction:
 

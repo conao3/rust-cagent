@@ -129,7 +129,7 @@ pub async fn run_server(
     client.initialize().await?;
     let thread_id = client.thread_start().await?;
 
-    tracing::info!("codex thread started: {thread_id}");
+    tracing::info!("Codex thread started");
 
     let (prompt_tx, mut prompt_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
     start_fifo_line_reader(&send_fifo_path, prompt_tx.clone());

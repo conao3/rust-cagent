@@ -1,9 +1,13 @@
 use std::collections::HashMap;
+use std::future::Future;
 use std::io::Write;
 use std::sync::Arc;
+use std::time::Duration;
 
+use teloxide::RequestError;
 use teloxide::prelude::*;
 use teloxide::types::ChatAction;
+use teloxide::update_listeners::Polling;
 use tokio::io::AsyncBufReadExt;
 use tokio::sync::RwLock;
 use tokio::task::AbortHandle;
@@ -20,6 +24,51 @@ struct ClaudeCommand(Arc<String>);
 
 #[derive(Clone)]
 struct CodexCommand(Arc<String>);
+
+fn request_error_kind(error: &RequestError) -> &'static str {
+    match error {
+        RequestError::Api(_) => "API error",
+        RequestError::MigrateToChatId(_) => "chat migrated",
+        RequestError::RetryAfter(_) => "rate limited",
+        RequestError::Network(_) => "network error",
+        RequestError::InvalidJson { .. } => "invalid response",
+        RequestError::Io(_) => "I/O error",
+    }
+}
+
+fn setup_retry_delay(error: &RequestError, attempt: u32) -> Option<Duration> {
+    if attempt >= 2 {
+        return None;
+    }
+    match error {
+        RequestError::Network(_) => Some(Duration::from_secs(1 << attempt)),
+        RequestError::RetryAfter(seconds) if seconds.duration() <= Duration::from_secs(30) => {
+            Some(seconds.duration())
+        }
+        _ => None,
+    }
+}
+
+async fn has_webhook<F>(mut request: impl FnMut() -> F) -> anyhow::Result<bool>
+where
+    F: Future<Output = Result<bool, RequestError>>,
+{
+    for attempt in 0..=2 {
+        match request().await {
+            Ok(configured) => return Ok(configured),
+            Err(error) => {
+                let kind = request_error_kind(&error);
+                if let Some(delay) = setup_retry_delay(&error, attempt) {
+                    tracing::warn!(kind, "Telegram webhook check failed; retrying");
+                    tokio::time::sleep(delay).await;
+                } else {
+                    anyhow::bail!("could not check Telegram webhook: {kind}");
+                }
+            }
+        }
+    }
+    unreachable!()
+}
 
 pub async fn start() -> anyhow::Result<()> {
     tracing::info!("telegram bot starting");
@@ -43,7 +92,16 @@ pub async fn start() -> anyhow::Result<()> {
     ));
 
     let bot = Bot::new(&cfg.telegram.token);
-    let session_map = SessionMap::load();
+    let session_map =
+        SessionMap::load(crate::server::server_state_dir().join("telegram-mapping.json"))?;
+    anyhow::ensure!(
+        !has_webhook(|| async { bot.get_webhook_info().await.map(|info| info.url.is_some()) })
+            .await?,
+        "Telegram already has a webhook configured; remove it before starting polling"
+    );
+    let listener = Polling::builder(bot.clone())
+        .timeout(Duration::from_secs(10))
+        .build();
     let active_subscribers: Arc<RwLock<HashMap<String, AbortHandle>>> =
         Arc::new(RwLock::new(HashMap::new()));
 
@@ -60,9 +118,24 @@ pub async fn start() -> anyhow::Result<()> {
             active_subscribers,
             bot.clone()
         ])
+        .default_handler(|_| async {})
+        .error_handler(Arc::new(|_: anyhow::Error| async {
+            tracing::warn!("could not handle Telegram message");
+        }))
         .build()
-        .dispatch()
-        .await;
+        .try_dispatch_with_listener(
+            listener,
+            Arc::new(|error: RequestError| async move {
+                tracing::warn!(kind = request_error_kind(&error), "Telegram polling failed");
+            }),
+        )
+        .await
+        .map_err(|error| {
+            anyhow::anyhow!(
+                "Telegram polling startup failed: {}",
+                request_error_kind(&error)
+            )
+        })?;
 
     tracing::info!("telegram bot dispatcher stopped");
     Ok(())
@@ -108,11 +181,6 @@ fn dispatch_respawn(
     }
 }
 
-fn session_id_from_key(key: &ConversationKey) -> String {
-    let thread_id = key.thread_id.map(|id| id.0.0).unwrap_or(0);
-    format!("{}:{thread_id}", key.chat_id)
-}
-
 #[allow(clippy::too_many_arguments)]
 async fn handle_message(
     bot: Bot,
@@ -130,9 +198,9 @@ async fn handle_message(
     };
 
     let key = ConversationKey::from_message(&msg);
-    let derived_session_id = session_id_from_key(&key);
+    let derived_session_id = key.session_id();
     let chat_id = ChatId(key.chat_id);
-    tracing::info!(session_id = %derived_session_id, "received message: {}", &text[..text.len().min(100)]);
+    tracing::debug!("received Telegram text message");
 
     if text == "/new" {
         if let Some(handle) = active_subscribers.write().await.remove(&derived_session_id) {
@@ -158,9 +226,7 @@ async fn handle_message(
             })
             .await??
         };
-        session_map
-            .insert(key.clone(), derived_session_id.clone())
-            .await;
+        record_mapping(&session_map, &key).await;
 
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
         let abort_handle = spawn_output_subscriber(
@@ -183,7 +249,6 @@ async fn handle_message(
         return Ok(());
     }
 
-    tracing::info!(session_id = %derived_session_id, "sending typing action");
     let mut typing_req = bot.send_chat_action(chat_id, ChatAction::Typing);
     if let Some(thread_id) = key.thread_id {
         typing_req = typing_req.message_thread_id(thread_id);
@@ -192,9 +257,9 @@ async fn handle_message(
 
     let session_id = derived_session_id;
     let is_new_session = !server::session_dir(&session_id).exists();
-    tracing::info!(session_id = %session_id, is_new_session, "session check");
+    tracing::debug!(is_new_session, "checked Telegram session");
     if is_new_session {
-        tracing::info!(session_id = %session_id, "launching new session");
+        tracing::debug!("launching Telegram session");
         {
             let (at, sid, cc, ccd, coc, txt) = (
                 agent_type.clone(),
@@ -209,9 +274,9 @@ async fn handle_message(
             })
             .await??
         };
-        tracing::info!(session_id = %session_id, "session launched");
+        tracing::debug!("Telegram session launched");
     }
-    session_map.insert(key.clone(), session_id.clone()).await;
+    record_mapping(&session_map, &key).await;
 
     let already_subscribed = active_subscribers.read().await.contains_key(&session_id);
     if !already_subscribed {
@@ -243,6 +308,12 @@ async fn handle_message(
     Ok(())
 }
 
+async fn record_mapping(map: &SessionMap, key: &ConversationKey) {
+    if map.record(key.clone()).await.is_err() {
+        tracing::warn!("could not persist Telegram session mapping");
+    }
+}
+
 fn spawn_output_subscriber(
     bot: Bot,
     session_id: String,
@@ -267,7 +338,7 @@ fn spawn_output_subscriber(
         {
             Ok(s) => s,
             Err(e) => {
-                tracing::error!("failed to open message_receive.fifo for {session_id}: {e}");
+                tracing::warn!(kind = ?e.kind(), "could not open Telegram session output");
                 let _ = ready_tx.send(());
                 return;
             }
@@ -326,12 +397,15 @@ fn spawn_output_subscriber(
             };
 
             for chunk in format::split_for_telegram(&text) {
-                let mut req = bot.send_message(chat_id, &chunk);
+                let mut req = bot.send_message(chat_id, chunk);
                 if let Some(thread_id) = key.thread_id {
                     req = req.message_thread_id(thread_id);
                 }
                 if let Err(e) = req.await {
-                    tracing::error!("failed to send telegram message: {e}");
+                    tracing::warn!(
+                        kind = request_error_kind(&e),
+                        "could not send Telegram message"
+                    );
                 }
             }
         }
@@ -339,4 +413,59 @@ fn spawn_output_subscriber(
         typing_handle.abort();
     });
     handle.abort_handle()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use teloxide::types::Seconds;
+
+    #[test]
+    fn startup_retry_is_bounded_and_honors_telegram_delay() {
+        let throttled = RequestError::RetryAfter(Seconds::from_seconds(12));
+        assert_eq!(
+            setup_retry_delay(&throttled, 0),
+            Some(Duration::from_secs(12))
+        );
+        assert_eq!(setup_retry_delay(&throttled, 2), None);
+        let too_long = RequestError::RetryAfter(Seconds::from_seconds(91));
+        assert_eq!(setup_retry_delay(&too_long, 0), None);
+    }
+
+    #[tokio::test]
+    async fn webhook_preflight_only_retries_retryable_errors() {
+        let mut attempts = 0;
+        let configured = has_webhook(|| {
+            attempts += 1;
+            std::future::ready(if attempts == 1 {
+                Err(RequestError::RetryAfter(Seconds::from_seconds(0)))
+            } else {
+                Ok(true)
+            })
+        })
+        .await
+        .unwrap();
+        assert!(configured);
+        assert_eq!(attempts, 2);
+    }
+
+    #[tokio::test]
+    async fn webhook_preflight_does_not_disclose_raw_responses() {
+        let raw = "synthetic private response";
+        let mut attempts = 0;
+        let error = has_webhook(|| {
+            attempts += 1;
+            std::future::ready(Err(RequestError::InvalidJson {
+                source: Arc::new(serde_json::from_str::<bool>(raw).unwrap_err()),
+                raw: raw.into(),
+            }))
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(attempts, 1);
+        assert_eq!(
+            error.to_string(),
+            "could not check Telegram webhook: invalid response"
+        );
+    }
 }

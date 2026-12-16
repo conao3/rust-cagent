@@ -58,6 +58,9 @@ enum SessionCommand {
     /// List the live sessions, removing the directories of dead ones
     #[command(name = "list-sessions")]
     List,
+    /// Report local session state without starting, stopping, or cleaning up a session
+    #[command(name = "inspect-session")]
+    Inspect(SessionIdArgs),
     /// Kill every session and remove all session directories
     #[command(name = "prune-sessions")]
     Prune,
@@ -130,6 +133,18 @@ impl AgentArgs {
                 "--claude-config-dir applies only to --agent claude",
             ));
         }
+        if self.agent_command().trim().is_empty() {
+            return Err(parameter("--agent-command must not be blank"));
+        }
+        for (option, value) in [
+            ("--agent-command", self.agent_command.as_deref()),
+            ("--claude-config-dir", self.claude_config_dir.as_deref()),
+            ("--initial-prompt", self.initial_prompt.as_deref()),
+        ] {
+            if value.is_some_and(|value| value.contains('\0')) {
+                return Err(parameter(format!("{option} must not contain a NUL byte")));
+            }
+        }
         Ok(())
     }
 }
@@ -141,6 +156,9 @@ struct CreateSessionArgs {
     /// Session ID to use (a random 8-digit hex ID when omitted)
     #[arg(long, allow_hyphen_values = true)]
     session_id: Option<String>,
+    /// Validate the request without starting a session
+    #[arg(long)]
+    dry_run: bool,
 }
 
 #[derive(Args)]
@@ -191,6 +209,15 @@ struct JobIdArgs {
 struct CreateSessionOutput {
     session_id: String,
     agent: Agent,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "PascalCase")]
+struct DryRunOutput {
+    dry_run: bool,
+    session_id: Option<String>,
+    agent: Agent,
+    initial_prompt_provided: bool,
 }
 
 #[derive(Serialize)]
@@ -246,7 +273,12 @@ fn failed(error: anyhow::Error) -> Error {
     other(format!("{error:#}"))
 }
 
+fn validate_session_id(session_id: &str) -> Result<()> {
+    session_store::validate_session_id(session_id).map_err(|error| parameter(error.to_string()))
+}
+
 fn require_session(session_id: &str) -> Result<()> {
+    validate_session_id(session_id)?;
     if session_store::session_exists(session_id) {
         Ok(())
     } else {
@@ -264,7 +296,7 @@ fn require_server() -> Result<()> {
 }
 
 pub fn debug_requested() -> bool {
-    std::env::args().any(|arg| arg == "--debug")
+    std::env::args_os().any(|arg| arg == "--debug")
 }
 
 pub async fn main() -> i32 {
@@ -281,10 +313,6 @@ async fn run() -> Result<()> {
     let mut root = Cli::command();
     root.build();
     let argv = grammar::prepare(&root, std::env::args_os().collect())?;
-    if argv.iter().any(|token| token == "--debug") {
-        eprintln!("debug: argv {:?}", &argv[1..]);
-    }
-
     let cli = match Cli::try_parse_from(&argv) {
         Ok(cli) => cli,
         Err(error) => {
@@ -300,8 +328,26 @@ async fn run() -> Result<()> {
             return Ok(());
         }
         Command::Session(command) => match command {
+            SessionCommand::Create(args) if args.dry_run => {
+                args.agent.validate()?;
+                if let Some(id) = &args.session_id {
+                    validate_session_id(id)?;
+                }
+                (
+                    "create-session",
+                    to_value(&DryRunOutput {
+                        dry_run: true,
+                        session_id: args.session_id,
+                        agent: args.agent.agent,
+                        initial_prompt_provided: args.agent.initial_prompt.is_some(),
+                    })?,
+                )
+            }
             SessionCommand::Create(args) => {
                 args.agent.validate()?;
+                if let Some(id) = &args.session_id {
+                    validate_session_id(id)?;
+                }
                 require_server()?;
                 let agent = &args.agent;
                 let session_id = match (agent.agent, args.session_id.as_deref()) {
@@ -340,6 +386,7 @@ async fn run() -> Result<()> {
                 )
             }
             SessionCommand::Run(args) => {
+                validate_session_id(&args.session_id)?;
                 args.agent.validate()?;
                 let agent = &args.agent;
                 match agent.agent {
@@ -376,7 +423,15 @@ async fn run() -> Result<()> {
                     sessions: session_store::prune_sessions().map_err(failed)?,
                 })?,
             ),
+            SessionCommand::Inspect(args) => {
+                validate_session_id(&args.session_id)?;
+                let inspection = session_store::inspect_session(&args.session_id)
+                    .map_err(failed)?
+                    .ok_or_else(|| target(format!("session not found: {}", args.session_id)))?;
+                ("inspect-session", to_value(&inspection)?)
+            }
             SessionCommand::Kill(args) => {
+                require_session(&args.session_id)?;
                 if !session_store::session_dir(&args.session_id)
                     .join("meta.json")
                     .exists()

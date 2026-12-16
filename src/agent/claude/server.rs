@@ -1,6 +1,6 @@
 use std::fs;
 use std::io::Read;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc as std_mpsc;
 
@@ -14,8 +14,36 @@ struct SessionMeta {
     cwd: String,
 }
 
+fn session_root() -> PathBuf {
+    std::env::var_os("CAGENT_SESSION_DIR")
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/tmp/cagent/session"))
+}
+
+pub fn validate_session_id(id: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !id.trim().is_empty()
+            && id.len() <= 255
+            && !matches!(id, "." | "..")
+            && !id.contains(['/', '\\'])
+            && !id.chars().any(char::is_control),
+        "session ID must be a single non-empty name of at most 255 bytes, without path separators or control characters"
+    );
+    Ok(())
+}
+
+fn checked_pid(pid: u32) -> Option<libc::pid_t> {
+    libc::pid_t::try_from(pid).ok().filter(|pid| *pid > 1)
+}
+
+fn is_pid_alive(pid: libc::pid_t) -> bool {
+    (unsafe { libc::kill(pid, 0) }) == 0
+        || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
 pub fn session_dir(session_id: &str) -> PathBuf {
-    PathBuf::from(format!("/tmp/cagent/session/{session_id}"))
+    session_root().join(session_id)
 }
 
 pub fn message_send_fifo_path(session_id: &str) -> PathBuf {
@@ -27,19 +55,25 @@ pub fn message_receive_fifo_path(session_id: &str) -> PathBuf {
 }
 
 pub fn create_session_dir(session_id: &str) -> anyhow::Result<PathBuf> {
+    validate_session_id(session_id)?;
     let dir = session_dir(session_id);
-    fs::create_dir_all(&dir)?;
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&dir)?;
+    anyhow::ensure!(
+        fs::symlink_metadata(&dir)?.is_dir(),
+        "session path is not a directory"
+    );
 
-    let send_fifo_path = message_send_fifo_path(session_id);
-    if !send_fifo_path.exists() {
-        nix_mkfifo(&send_fifo_path)?;
+    for name in ["message_send.fifo", "message_receive.fifo"] {
+        let path = dir.join(name);
+        match fs::symlink_metadata(&path) {
+            Ok(meta) => anyhow::ensure!(meta.file_type().is_fifo(), "{name} is not a FIFO"),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => nix_mkfifo(&path)?,
+            Err(error) => return Err(error.into()),
+        }
     }
-
-    let receive_fifo_path = message_receive_fifo_path(session_id);
-    if !receive_fifo_path.exists() {
-        nix_mkfifo(&receive_fifo_path)?;
-    }
-
     Ok(dir)
 }
 
@@ -148,6 +182,9 @@ pub fn start_fifo_broadcast(
 }
 
 pub fn cleanup_session_dir(session_id: &str) {
+    if validate_session_id(session_id).is_err() {
+        return;
+    }
     let dir = session_dir(session_id);
     if dir.exists() {
         let _ = fs::remove_dir_all(&dir);
@@ -155,15 +192,73 @@ pub fn cleanup_session_dir(session_id: &str) {
 }
 
 pub fn write_meta(session_id: &str, cwd: &Path) -> anyhow::Result<()> {
+    validate_session_id(session_id)?;
+    let dir = session_dir(session_id);
+    anyhow::ensure!(
+        fs::symlink_metadata(&dir)?.is_dir(),
+        "session path is not a directory"
+    );
     let meta = SessionMeta {
         pid: std::process::id(),
         cwd: cwd.to_string_lossy().into_owned(),
     };
-    fs::write(
-        session_dir(session_id).join("meta.json"),
-        serde_json::to_string(&meta)?,
-    )?;
-    Ok(())
+    crate::state_file::write_json(&dir.join("meta.json"), &meta)
+}
+
+#[derive(Serialize)]
+enum SessionStatus {
+    Running,
+    Stale,
+    MissingMetadata,
+    InvalidMetadata,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct SessionInspection {
+    session_id: String,
+    status: SessionStatus,
+    pid: Option<u32>,
+    cwd: Option<String>,
+}
+
+pub fn inspect_session(id: &str) -> anyhow::Result<Option<SessionInspection>> {
+    validate_session_id(id)?;
+    let dir = session_dir(id);
+    match fs::symlink_metadata(&dir) {
+        Ok(meta) => anyhow::ensure!(meta.is_dir(), "session path is not a directory"),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    }
+
+    let path = dir.join("meta.json");
+    let (status, meta) = match fs::symlink_metadata(&path) {
+        Ok(stat) if stat.is_file() => match fs::read(&path) {
+            Ok(data) => match serde_json::from_slice::<SessionMeta>(&data) {
+                Ok(meta) => match checked_pid(meta.pid) {
+                    Some(pid) if is_pid_alive(pid) => (SessionStatus::Running, Some(meta)),
+                    Some(_) => (SessionStatus::Stale, Some(meta)),
+                    None => (SessionStatus::InvalidMetadata, None),
+                },
+                Err(_) => (SessionStatus::InvalidMetadata, None),
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                (SessionStatus::MissingMetadata, None)
+            }
+            Err(error) => return Err(error.into()),
+        },
+        Ok(_) => (SessionStatus::InvalidMetadata, None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            (SessionStatus::MissingMetadata, None)
+        }
+        Err(error) => return Err(error.into()),
+    };
+    Ok(Some(SessionInspection {
+        session_id: id.to_owned(),
+        status,
+        pid: meta.as_ref().map(|meta| meta.pid),
+        cwd: meta.map(|meta| meta.cwd),
+    }))
 }
 
 #[derive(Serialize)]
@@ -190,7 +285,7 @@ pub struct PrunedSession {
 }
 
 pub fn list_sessions() -> anyhow::Result<Vec<SessionInfo>> {
-    let base = PathBuf::from("/tmp/cagent/session");
+    let base = session_root();
     let mut sessions = Vec::new();
     if !base.exists() {
         return Ok(sessions);
@@ -198,6 +293,9 @@ pub fn list_sessions() -> anyhow::Result<Vec<SessionInfo>> {
 
     for entry in fs::read_dir(&base)? {
         let entry = entry?;
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
         let meta_path = entry.path().join("meta.json");
         let content = match fs::read_to_string(&meta_path) {
             Ok(c) => c,
@@ -208,7 +306,7 @@ pub fn list_sessions() -> anyhow::Result<Vec<SessionInfo>> {
             Err(_) => continue,
         };
 
-        let alive = unsafe { libc::kill(meta.pid as i32, 0) } == 0;
+        let alive = checked_pid(meta.pid).is_some_and(is_pid_alive);
         if !alive {
             cleanup_session_dir(&entry.file_name().to_string_lossy());
             continue;
@@ -225,7 +323,7 @@ pub fn list_sessions() -> anyhow::Result<Vec<SessionInfo>> {
 }
 
 pub fn prune_sessions() -> anyhow::Result<Vec<PrunedSession>> {
-    let base = PathBuf::from("/tmp/cagent/session");
+    let base = session_root();
     let mut pruned = Vec::new();
     if !base.exists() {
         return Ok(pruned);
@@ -234,6 +332,9 @@ pub fn prune_sessions() -> anyhow::Result<Vec<PrunedSession>> {
     for entry in fs::read_dir(&base)? {
         let entry = entry?;
         let sid = entry.file_name().to_string_lossy().to_string();
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
         let meta_path = entry.path().join("meta.json");
         let content = match fs::read_to_string(&meta_path) {
             Ok(c) => c,
@@ -260,7 +361,16 @@ pub fn prune_sessions() -> anyhow::Result<Vec<PrunedSession>> {
             }
         };
 
-        unsafe { libc::kill(-(meta.pid as i32), libc::SIGKILL) };
+        let Some(pid) = checked_pid(meta.pid) else {
+            cleanup_session_dir(&sid);
+            pruned.push(PrunedSession {
+                session_id: sid,
+                pid: None,
+                action: PruneAction::RemovedWithInvalidMeta,
+            });
+            continue;
+        };
+        unsafe { libc::kill(-pid, libc::SIGKILL) };
         cleanup_session_dir(&sid);
         pruned.push(PrunedSession {
             session_id: sid,
@@ -273,26 +383,34 @@ pub fn prune_sessions() -> anyhow::Result<Vec<PrunedSession>> {
 }
 
 pub fn session_exists(session_id: &str) -> bool {
-    session_dir(session_id).exists()
+    validate_session_id(session_id).is_ok()
+        && fs::symlink_metadata(session_dir(session_id)).is_ok_and(|meta| meta.is_dir())
 }
 
 pub fn kill_session(session_id: &str) -> anyhow::Result<u32> {
+    validate_session_id(session_id)?;
+    anyhow::ensure!(session_exists(session_id), "session directory not found");
     let meta_path = session_dir(session_id).join("meta.json");
     let meta: SessionMeta = serde_json::from_str(&fs::read_to_string(&meta_path)?)?;
 
-    unsafe {
-        libc::kill(-(meta.pid as i32), libc::SIGKILL);
+    let pid = checked_pid(meta.pid).ok_or_else(|| anyhow::anyhow!("invalid session PID"))?;
+    if unsafe { libc::kill(-pid, libc::SIGKILL) } != 0 {
+        return Err(std::io::Error::last_os_error().into());
     }
 
     Ok(meta.pid)
 }
 
 pub fn force_kill_session(session_id: &str) {
+    if !session_exists(session_id) {
+        return;
+    }
     let meta_path = session_dir(session_id).join("meta.json");
     if let Ok(content) = fs::read_to_string(&meta_path)
         && let Ok(meta) = serde_json::from_str::<SessionMeta>(&content)
+        && let Some(pid) = checked_pid(meta.pid)
     {
-        unsafe { libc::kill(-(meta.pid as i32), libc::SIGKILL) };
+        unsafe { libc::kill(-pid, libc::SIGKILL) };
     }
     cleanup_session_dir(session_id);
 }
