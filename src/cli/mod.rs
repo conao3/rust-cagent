@@ -510,7 +510,12 @@ async fn run() -> Result<()> {
             }
             SessionCommand::SendPrompt(args) => {
                 require_session(&args.session_id)?;
-                session_fifo::send_prompt(&args.session_id, &args.prompt).map_err(failed)?;
+                session_fifo::send_prompt(&args.session_id, &args.prompt).map_err(
+                    |err| match err {
+                        session_fifo::SendPromptError::TargetNotRunning(msg) => target(msg),
+                        session_fifo::SendPromptError::Other(err) => failed(err),
+                    },
+                )?;
                 (
                     "send-prompt",
                     to_value(&SendPromptOutput {

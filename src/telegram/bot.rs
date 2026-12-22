@@ -1,6 +1,5 @@
 use std::collections::HashMap;
 use std::future::Future;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -14,7 +13,8 @@ use tokio::sync::RwLock;
 use tokio::task::AbortHandle;
 
 use crate::session::{
-    self, SessionAgent, SpawnSessionOptions, message as session_message, store as session_store,
+    self, SessionAgent, SpawnSessionOptions, fifo as session_fifo, message as session_message,
+    store as session_store,
 };
 
 use super::config::{self, AgentType};
@@ -305,11 +305,8 @@ async fn handle_message(
         let fifo_path = session_store::message_send_fifo_path(&session_id)?;
 
         tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
-            let mut fifo = std::fs::OpenOptions::new().write(true).open(&fifo_path)?;
-            fifo.write_all(text.as_bytes())?;
-            fifo.write_all(b"\n")?;
-            fifo.flush()?;
-            Ok(())
+            session_fifo::write_prompt_to_fifo(&fifo_path, &text)
+                .map_err(|err| anyhow::anyhow!("{err}"))
         })
         .await??;
     }
@@ -346,15 +343,22 @@ fn spawn_output_subscriber(
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
 
-        let stream = match tokio::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&recv_fifo_path)
-            .await
+        let stream = match tokio::time::timeout(
+            Duration::from_secs(6),
+            tokio::fs::OpenOptions::new()
+                .read(true)
+                .open(&recv_fifo_path),
+        )
+        .await
         {
-            Ok(s) => s,
-            Err(e) => {
+            Ok(Ok(s)) => s,
+            Ok(Err(e)) => {
                 tracing::warn!(kind = ?e.kind(), "could not open Telegram session output");
+                let _ = ready_tx.send(());
+                return;
+            }
+            Err(_) => {
+                tracing::warn!("timed out waiting for Telegram session output writer");
                 let _ = ready_tx.send(());
                 return;
             }

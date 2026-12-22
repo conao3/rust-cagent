@@ -1,4 +1,4 @@
-use std::io::Read;
+use std::io::{ErrorKind, Read};
 use std::mem::MaybeUninit;
 use std::path::Path;
 use std::sync::mpsc;
@@ -8,7 +8,10 @@ use tokio::sync::oneshot;
 
 fn terminal_size() -> PtySize {
     let mut ws = unsafe { MaybeUninit::<libc::winsize>::zeroed().assume_init() };
-    if unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut ws) } != 0 {
+    if unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut ws) } != 0
+        || ws.ws_row == 0
+        || ws.ws_col == 0
+    {
         return PtySize {
             rows: 24,
             cols: 80,
@@ -33,6 +36,7 @@ pub struct PtyHandle {
 pub fn spawn_claude(
     cwd: &Path,
     command: &str,
+    claude_config_dir: Option<&str>,
     initial_prompt: Option<&str>,
 ) -> anyhow::Result<PtyHandle> {
     let size = terminal_size();
@@ -44,6 +48,9 @@ pub fn spawn_claude(
     if let Some(prompt) = initial_prompt {
         cmd.arg(prompt);
     }
+    if let Some(dir) = claude_config_dir {
+        cmd.env("CLAUDE_CONFIG_DIR", dir);
+    }
     cmd.cwd(cwd);
 
     let mut child = pair.slave.spawn_command(cmd)?;
@@ -52,15 +59,22 @@ pub fn spawn_claude(
     let (output_tx, output_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
     let mut reader = pair.master.try_clone_reader()?;
     std::thread::spawn(move || {
-        let mut buf = [0u8; 4096];
+        let mut maybe_tx = Some(output_tx);
+        let mut buf = [0u8; 8192];
         loop {
             match reader.read(&mut buf) {
-                Ok(0) | Err(_) => break,
+                Ok(0) => break,
                 Ok(n) => {
-                    if output_tx.send(buf[..n].to_vec()).is_err() {
-                        break;
+                    if let Some(ref tx) = maybe_tx
+                        && tx.send(buf[..n].to_vec()).is_err()
+                    {
+                        // Keep draining the PTY master until EOF even when the caller drops
+                        // `output_rx`, preventing the child TUI from deadlocking on full PTY buffers.
+                        maybe_tx = None;
                     }
                 }
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(_) => break,
             }
         }
     });
@@ -90,4 +104,73 @@ pub fn spawn_claude(
         input_tx,
         output_rx,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn pty_drains_large_output_after_receiver_is_dropped() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let script = tmp.path().join("loud-claude.sh");
+        // Write > 1 MiB (32768 * 36 bytes) to stdout so an undrained PTY would deadlock.
+        fs::write(
+            &script,
+            "#!/bin/sh\ni=0\nwhile [ \"$i\" -lt 32768 ]; do\n  printf '0123456789abcdef0123456789abcdef012\\n'\n  i=$((i + 1))\ndone\n",
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let handle =
+            spawn_claude(tmp.path(), script.to_str().unwrap(), None, None).expect("spawn pty");
+        drop(handle.output_rx);
+
+        let code = tokio::time::timeout(Duration::from_secs(10), handle.child_exited)
+            .await
+            .expect("child must not deadlock when output_rx is dropped")
+            .expect("oneshot")
+            .expect("wait");
+        assert_eq!(code, 0);
+    }
+
+    #[tokio::test]
+    async fn spawn_claude_propagates_claude_config_dir_env() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let script = tmp.path().join("env-claude.sh");
+        let out_file = tmp.path().join("recorded-env.txt");
+        fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nprintf '%s' \"$CLAUDE_CONFIG_DIR\" > '{}'\n",
+                out_file.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let expected_dir = tmp.path().join("custom-claude-cfg");
+        let handle = spawn_claude(
+            tmp.path(),
+            script.to_str().unwrap(),
+            Some(expected_dir.to_str().unwrap()),
+            Some("initial"),
+        )
+        .expect("spawn pty");
+        drop(handle.output_rx);
+
+        let code = tokio::time::timeout(Duration::from_secs(5), handle.child_exited)
+            .await
+            .expect("timeout")
+            .expect("oneshot")
+            .expect("wait");
+        assert_eq!(code, 0);
+        assert_eq!(
+            fs::read_to_string(&out_file).unwrap(),
+            expected_dir.to_str().unwrap()
+        );
+    }
 }

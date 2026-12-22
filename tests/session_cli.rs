@@ -105,3 +105,37 @@ fn inspection_does_not_modify_fixture_state() {
     );
     assert_eq!(fs::read_to_string(&meta).unwrap(), fixture.to_string());
 }
+
+#[test]
+fn send_prompt_to_fifo_without_reader_fails_immediately_with_254() {
+    let temp = TempDir::new().unwrap();
+    let path = temp.path();
+    let session = path.join("sessions/dead-fifo");
+    fs::create_dir_all(&session).unwrap();
+
+    let fifo_path = session.join("message_send.fifo");
+    let mkfifo_status = Command::new("mkfifo")
+        .args(["-m", "0600"])
+        .arg(&fifo_path)
+        .status()
+        .expect("run mkfifo");
+    assert!(mkfifo_status.success());
+
+    let output = invoke(
+        path,
+        &[
+            "session",
+            "send-prompt",
+            "--session-id",
+            "dead-fifo",
+            "--prompt",
+            "hello",
+        ],
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(254),
+        "stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}

@@ -2,30 +2,38 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Serialize)]
 pub struct JsonRpcRequest {
+    pub jsonrpc: &'static str,
     pub id: u64,
     pub method: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub params: Option<serde_json::Value>,
 }
 
-#[allow(dead_code)]
+#[derive(Debug, Serialize)]
+pub struct JsonRpcNotification {
+    pub jsonrpc: &'static str,
+    pub method: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub params: Option<serde_json::Value>,
+}
+
 #[derive(Debug, Deserialize)]
 pub struct JsonRpcResponse {
     pub id: u64,
     pub result: serde_json::Value,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Deserialize)]
 pub struct JsonRpcError {
     pub id: u64,
     pub error: JsonRpcErrorDetail,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Deserialize)]
 pub struct JsonRpcErrorDetail {
     pub code: i64,
+    #[serde(default)]
+    pub message: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -40,11 +48,11 @@ pub struct ClientInfo {
     pub version: String,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InitializeResponse {
-    pub user_agent: String,
+    #[serde(default)]
+    pub user_agent: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -54,14 +62,12 @@ pub struct ThreadStartParams {
     pub approval_policy: Option<String>,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ThreadStartResponse {
     pub thread: Thread,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Thread {
@@ -81,14 +87,12 @@ pub enum UserInput {
     Text { text: String },
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TurnStartResponse {
     pub turn: Turn,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Turn {
@@ -96,7 +100,7 @@ pub struct Turn {
     pub status: String,
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum Notification {
     TurnStarted,
     TurnCompleted,
@@ -105,8 +109,7 @@ pub enum Notification {
     Other(()),
 }
 
-#[allow(dead_code)]
-#[derive(Debug, Deserialize)]
+#[derive(Debug, PartialEq, Eq, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum ThreadItem {
     AgentMessage {

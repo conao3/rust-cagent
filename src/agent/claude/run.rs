@@ -16,17 +16,20 @@ pub async fn run_server(
 
     store::write_meta(session_id, cwd)?;
 
-    let handle = pty::spawn_claude(cwd, claude_command, initial_prompt)?;
+    // Initialize directory watching and snapshot pre-existing `.jsonl` files BEFORE spawning
+    // Claude so fast startup output cannot race ahead of watcher registration.
+    let prepared_watch =
+        session::PreparedSessionWatch::new(cwd, claude_command, claude_config_dir.map(Path::new))?;
+
+    let handle = pty::spawn_claude(cwd, claude_command, claude_config_dir, initial_prompt)?;
 
     fifo::start_pty_fifo_reader(&send_fifo_path, handle.input_tx.clone());
 
     drop(handle.output_rx);
 
     let (session_tx, session_rx) = tokio::sync::mpsc::unbounded_channel();
-    let session_cwd = cwd.to_path_buf();
-    let session_config_dir = claude_config_dir.map(std::path::PathBuf::from);
     tokio::task::spawn_blocking(move || {
-        if let Err(e) = session::watch_session(&session_cwd, session_config_dir, session_tx) {
+        if let Err(e) = prepared_watch.run(session_tx) {
             tracing::error!("session watcher error: {e}");
         }
     });
