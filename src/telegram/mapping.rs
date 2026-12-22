@@ -159,4 +159,53 @@ mod tests {
         assert!(SessionMap::load(&path).is_err());
         assert_eq!(fs::read(&path).unwrap(), b"truncated");
     }
+
+    #[test]
+    fn pbt_conversation_key_session_id_is_always_valid_and_injective() {
+        let mut seed: u64 = 0xc0de_2026_1223_0002;
+        let mut next_u64 = || {
+            seed = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = seed;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        };
+
+        let mut samples = vec![
+            (i64::MIN, None),
+            (i64::MIN, Some(i32::MIN)),
+            (i64::MIN, Some(i32::MAX)),
+            (-1, None),
+            (0, None),
+            (0, Some(0)),
+            (i64::MAX, None),
+            (i64::MAX, Some(i32::MIN)),
+            (i64::MAX, Some(i32::MAX)),
+        ];
+        for _ in 0..1000 {
+            let chat_id = next_u64() as i64;
+            let topic = if (next_u64() & 3) == 0 {
+                None
+            } else {
+                Some(next_u64() as i32)
+            };
+            samples.push((chat_id, topic));
+        }
+
+        let mut seen = std::collections::HashMap::<String, (i64, i32)>::new();
+        for (chat_id, topic) in samples {
+            let key = ConversationKey {
+                chat_id,
+                thread_id: topic.map(|t| ThreadId(MessageId(t))),
+            };
+            let sid = key.session_id();
+            crate::session::store::validate_session_id(&sid)
+                .unwrap_or_else(|e| panic!("generated invalid session_id {sid:?}: {e}"));
+
+            let canonical = (chat_id, topic.unwrap_or(0));
+            if let Some(prev) = seen.insert(sid.clone(), canonical) {
+                assert_eq!(prev, canonical, "collision on session_id {sid}");
+            }
+        }
+    }
 }

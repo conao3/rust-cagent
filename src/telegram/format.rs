@@ -68,4 +68,68 @@ mod tests {
         assert_eq!(filtered.len(), 1);
         assert!(!filtered[0].trim().is_empty());
     }
+
+    #[test]
+    fn pbt_split_for_telegram_invariants() {
+        let mut seed: u64 = 0x51a7_2026_1223_0001;
+        let mut next_u64 = || {
+            seed = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = seed;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        };
+
+        const ATOMS: &[&str] = &[
+            "a",
+            " ",
+            "\n",
+            "\r\n",
+            "漢字",
+            "🚀",
+            "🧪",
+            "line-of-ascii-text-",
+            "----------------------------------------------------------------",
+        ];
+
+        for case_idx in 0..300 {
+            let target_len = match case_idx % 6 {
+                0 => 0,
+                1 => (next_u64() as usize) % 64,
+                2 => 4090 + ((next_u64() as usize) % 20),
+                3 => 8185 + ((next_u64() as usize) % 30),
+                4 => (next_u64() as usize) % 10_000,
+                _ => 4095,
+            };
+            let mut s = String::with_capacity(target_len + 64);
+            while s.len() < target_len {
+                let atom = ATOMS[(next_u64() as usize) % ATOMS.len()];
+                s.push_str(atom);
+            }
+
+            let chunks = split_for_telegram(&s);
+            if s.is_empty() {
+                assert!(
+                    chunks.is_empty(),
+                    "case {case_idx}: empty string must yield 0 chunks"
+                );
+            } else {
+                assert!(
+                    chunks.iter().all(|chunk| !chunk.is_empty()),
+                    "case {case_idx}: chunks must be non-empty"
+                );
+            }
+            assert_eq!(
+                chunks.concat(),
+                s,
+                "case {case_idx}: concatenation must reconstruct input losslessly"
+            );
+            assert!(
+                chunks
+                    .iter()
+                    .all(|chunk| chunk.encode_utf16().count() <= TELEGRAM_LIMIT),
+                "case {case_idx}: chunk exceeded UTF-16 budget"
+            );
+        }
+    }
 }

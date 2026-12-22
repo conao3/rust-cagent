@@ -127,7 +127,7 @@ struct AgentArgs {
     #[arg(long)]
     claude_config_dir: Option<String>,
     /// Prompt sent when the session starts
-    #[arg(long)]
+    #[arg(long, allow_hyphen_values = true)]
     initial_prompt: Option<String>,
     /// Working directory of the session (defaults to current directory)
     #[arg(long)]
@@ -357,7 +357,9 @@ pub(crate) fn validate_spawn_argv(argv: &[String]) -> std::result::Result<Option
 }
 
 pub fn debug_requested() -> bool {
-    std::env::args_os().any(|arg| arg == "--debug")
+    let mut root = Cli::command();
+    root.build();
+    grammar::debug_requested_in(&root, std::env::args_os())
 }
 
 pub async fn main() -> i32 {
@@ -382,6 +384,7 @@ async fn run() -> Result<()> {
             std::process::exit(code);
         }
     };
+    tracing::debug!("parsed CLI command");
 
     let (name, value) = match cli.command {
         Command::Server(ServerCommand::Start) => {
@@ -677,6 +680,29 @@ mod tests {
         match cli.command {
             Command::Session(SessionCommand::Create(args)) => {
                 assert_eq!(args.agent.validate().unwrap_err().exit_code(), 252);
+            }
+            _ => panic!("unexpected command"),
+        }
+    }
+
+    #[test]
+    fn initial_prompt_accepts_hyphen_leading_values() {
+        let cli = parse(&[
+            "cagent",
+            "session",
+            "create-session",
+            "--agent",
+            "claude",
+            "--initial-prompt",
+            "- list tasks and --flags",
+            "--dry-run",
+        ]);
+        match cli.command {
+            Command::Session(SessionCommand::Create(args)) => {
+                assert_eq!(
+                    args.agent.initial_prompt.as_deref(),
+                    Some("- list tasks and --flags")
+                );
             }
             _ => panic!("unexpected command"),
         }
