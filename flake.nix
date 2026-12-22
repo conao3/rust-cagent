@@ -2,7 +2,10 @@
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
     flake-parts.url = "github:hercules-ci/flake-parts";
-    treefmt-nix.url = "github:numtide/treefmt-nix";
+    treefmt-nix = {
+      url = "github:numtide/treefmt-nix";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
   };
 
   outputs =
@@ -19,24 +22,36 @@
 
       perSystem =
         {
-          system,
+          pkgs,
           ...
         }:
         let
-          overlay =
-            final: prev:
-            let
-              rustPlatform = prev.rustPlatform;
-            in
-            {
-              inherit rustPlatform;
+          cargoToml = builtins.fromTOML (builtins.readFile ./Cargo.toml);
+          cagent = pkgs.rustPlatform.buildRustPackage {
+            pname = cargoToml.package.name;
+            inherit (cargoToml.package) version;
+            src = pkgs.lib.cleanSource ./.;
+            cargoLock.lockFile = ./Cargo.lock;
+            nativeBuildInputs = [ pkgs.pkg-config ];
+            buildInputs = [ pkgs.aws-lc ];
+            meta = {
+              inherit (cargoToml.package) description;
+              homepage = cargoToml.package.repository;
+              license = pkgs.lib.licenses.asl20;
+              mainProgram = "cagent";
             };
-          pkgs = import inputs.nixpkgs {
-            inherit system;
-            overlays = [ overlay ];
           };
         in
         {
+          packages = {
+            default = cagent;
+            inherit cagent;
+          };
+
+          checks = {
+            build = cagent;
+          };
+
           treefmt = {
             programs.nixfmt.enable = true;
             programs.rustfmt.enable = true;
@@ -46,6 +61,7 @@
             packages = with pkgs; [
               cargo
               rustc
+              rustfmt
               rust-analyzer
               clippy
             ];

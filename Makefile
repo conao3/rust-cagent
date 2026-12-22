@@ -4,15 +4,21 @@ build:
 
 .PHONY: run
 run:
-	cargo run
+	cargo run -- server start-server
+
+.PHONY: fmt-check
+fmt-check:
+	cargo fmt --check
 
 .PHONY: test
 test:
-	cargo test
+	cargo test --all-features
 
 .PHONY: check
 check:
-	cargo clippy
+	cargo fmt --check
+	cargo clippy --all-targets --all-features -- -D warnings
+	cargo test --all-features
 
 .PHONY: fmt
 fmt:

@@ -2,9 +2,20 @@
 name = "cagent"
 version = "0.2.0"
 edition = "2024"
-description = "A CLI agent tool"
+description = "Run Claude and Codex sessions from the command line or Telegram"
+readme = "README.md"
 license = "Apache-2.0"
 repository = "https://github.com/conao3/rust-cagent"
+keywords = ["cli", "claude", "codex", "telegram", "agent"]
+categories = ["command-line-utilities", "development-tools"]
+exclude = [
+    ".claude-dev",
+    ".github",
+    ".wt",
+    "docs/assets",
+    "flake.lock",
+    "flake.nix",
+]
 
 [dependencies]
 anyhow = "1.0"
