@@ -1,72 +1,13 @@
-use std::env;
 use std::io::{BufRead, BufReader};
 use std::os::unix::fs::OpenOptionsExt;
+use std::path::Path;
 
-use rand::RngExt;
-
-use crate::agent::claude::{server, session};
-use crate::server as launcher_server;
+use crate::session::{fifo, message, store};
 
 use super::client::CodexClient;
 use super::protocol::{Notification, ThreadItem};
 
-fn generate_session_id() -> String {
-    let mut rng = rand::rng();
-    format!("{:08x}", rng.random::<u32>())
-}
-
-pub fn launch_session(codex_command: &str, initial_prompt: Option<&str>) -> anyhow::Result<String> {
-    spawn_session(&generate_session_id(), codex_command, initial_prompt)
-}
-
-pub fn launch_session_with_id(
-    session_id: &str,
-    codex_command: &str,
-    initial_prompt: Option<&str>,
-) -> anyhow::Result<String> {
-    spawn_session(session_id, codex_command, initial_prompt)
-}
-
-pub fn respawn_session(
-    session_id: &str,
-    codex_command: &str,
-    initial_prompt: Option<&str>,
-) -> anyhow::Result<String> {
-    server::force_kill_session(session_id);
-    spawn_session(session_id, codex_command, initial_prompt)
-}
-
-fn spawn_session(
-    session_id: &str,
-    codex_command: &str,
-    initial_prompt: Option<&str>,
-) -> anyhow::Result<String> {
-    let session_id = session_id.to_string();
-
-    server::create_session_dir(&session_id)?;
-
-    let mut args = vec![
-        "session".to_string(),
-        "run-session".to_string(),
-        "--agent".to_string(),
-        "codex".to_string(),
-        "--session-id".to_string(),
-        session_id.clone(),
-        "--agent-command".to_string(),
-        codex_command.to_string(),
-    ];
-    if let Some(prompt) = initial_prompt {
-        args.extend(["--initial-prompt".to_string(), prompt.to_string()]);
-    }
-    launcher_server::spawn_via_server(args)?;
-
-    Ok(session_id)
-}
-
-fn start_fifo_line_reader(
-    fifo_path: &std::path::Path,
-    tx: tokio::sync::mpsc::UnboundedSender<String>,
-) {
+fn start_fifo_line_reader(fifo_path: &Path, tx: tokio::sync::mpsc::UnboundedSender<String>) {
     let fifo_path = fifo_path.to_path_buf();
     std::thread::spawn(move || {
         let file = match std::fs::OpenOptions::new()
@@ -106,7 +47,7 @@ fn start_fifo_line_reader(
 
 fn emit_session_message(
     broadcast_tx: &tokio::sync::mpsc::UnboundedSender<String>,
-    msg: &session::SessionMessage,
+    msg: &message::SessionMessage,
 ) {
     if let Ok(json) = serde_json::to_string(msg) {
         let _ = broadcast_tx.send(json);
@@ -117,15 +58,14 @@ pub async fn run_server(
     session_id: &str,
     codex_command: &str,
     initial_prompt: Option<&str>,
+    cwd: &Path,
 ) -> anyhow::Result<()> {
-    let cwd = env::current_dir()?;
+    let send_fifo_path = store::message_send_fifo_path(session_id)?;
+    let receive_fifo_path = store::message_receive_fifo_path(session_id)?;
 
-    let send_fifo_path = server::message_send_fifo_path(session_id);
-    let receive_fifo_path = server::message_receive_fifo_path(session_id);
+    store::write_meta(session_id, cwd)?;
 
-    server::write_meta(session_id, &cwd)?;
-
-    let mut client = CodexClient::spawn(codex_command, &cwd).await?;
+    let mut client = CodexClient::spawn(codex_command, cwd).await?;
     client.initialize().await?;
     let thread_id = client.thread_start().await?;
 
@@ -139,7 +79,7 @@ pub async fn run_server(
     }
 
     let (session_tx, session_rx) = tokio::sync::mpsc::unbounded_channel();
-    let _broadcast_tx = server::start_fifo_broadcast(receive_fifo_path, session_rx);
+    let _broadcast_tx = fifo::start_fifo_broadcast(receive_fifo_path, session_rx);
 
     loop {
         let prompt = match prompt_rx.recv().await {
@@ -149,9 +89,9 @@ pub async fn run_server(
 
         emit_session_message(
             &session_tx,
-            &session::SessionMessage::User {
-                message: session::MessageBody {
-                    content: vec![session::ContentBlock::Text {
+            &message::SessionMessage::User {
+                message: message::MessageBody {
+                    content: vec![message::ContentBlock::Text {
                         text: prompt.clone(),
                     }],
                 },
@@ -173,15 +113,15 @@ pub async fn run_server(
                     let blocks = match &item {
                         ThreadItem::AgentMessage { text } if !text.is_empty() => {
                             agent_text.clear();
-                            vec![session::ContentBlock::Text { text: text.clone() }]
+                            vec![message::ContentBlock::Text { text: text.clone() }]
                         }
                         ThreadItem::Reasoning { summary } if !summary.is_empty() => {
-                            vec![session::ContentBlock::Thinking {
+                            vec![message::ContentBlock::Thinking {
                                 thinking: summary.join("\n"),
                             }]
                         }
                         ThreadItem::CommandExecution { command, .. } if !command.is_empty() => {
-                            vec![session::ContentBlock::ToolUse {
+                            vec![message::ContentBlock::ToolUse {
                                 name: "command_execution".to_string(),
                                 input: serde_json::json!({ "command": command }),
                             }]
@@ -191,8 +131,8 @@ pub async fn run_server(
                     if !blocks.is_empty() {
                         emit_session_message(
                             &session_tx,
-                            &session::SessionMessage::Assistant {
-                                message: session::MessageBody { content: blocks },
+                            &message::SessionMessage::Assistant {
+                                message: message::MessageBody { content: blocks },
                             },
                         );
                     }
@@ -201,9 +141,9 @@ pub async fn run_server(
                     if !agent_text.is_empty() {
                         emit_session_message(
                             &session_tx,
-                            &session::SessionMessage::Assistant {
-                                message: session::MessageBody {
-                                    content: vec![session::ContentBlock::Text {
+                            &message::SessionMessage::Assistant {
+                                message: message::MessageBody {
+                                    content: vec![message::ContentBlock::Text {
                                         text: std::mem::take(&mut agent_text),
                                     }],
                                 },
@@ -226,7 +166,7 @@ pub async fn run_server(
     }
 
     client.kill().await;
-    server::cleanup_session_dir(session_id);
+    store::cleanup_session_dir(session_id);
 
     Ok(())
 }

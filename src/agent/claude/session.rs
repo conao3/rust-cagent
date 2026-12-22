@@ -5,53 +5,6 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc as std_mpsc;
 
 use notify::{EventKind, RecursiveMode, Watcher};
-use serde::{Deserialize, Serialize};
-
-#[allow(dead_code)]
-#[derive(Debug, Deserialize, Serialize)]
-#[serde(tag = "type", rename_all = "camelCase")]
-pub enum SessionMessage {
-    #[serde(rename = "queue_operation")]
-    QueueOperation(serde_json::Value),
-    #[serde(rename = "progress")]
-    Progress(serde_json::Value),
-    #[serde(rename = "user")]
-    User { message: MessageBody },
-    #[serde(rename = "assistant")]
-    Assistant { message: MessageBody },
-    #[serde(rename = "system")]
-    System(serde_json::Value),
-    #[serde(rename = "file_history_snapshot")]
-    FileHistorySnapshot(serde_json::Value),
-    #[serde(other)]
-    Unknown,
-}
-
-#[allow(dead_code)]
-#[derive(Debug, Deserialize, Serialize)]
-pub struct MessageBody {
-    #[serde(default)]
-    pub content: Vec<ContentBlock>,
-}
-
-#[allow(dead_code)]
-#[derive(Debug, Deserialize, Serialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum ContentBlock {
-    Text {
-        text: String,
-    },
-    Thinking {
-        thinking: String,
-    },
-    #[serde(rename = "tool_use")]
-    ToolUse {
-        name: String,
-        input: serde_json::Value,
-    },
-    #[serde(other)]
-    Other,
-}
 
 fn resolve_claude_config_dir() -> anyhow::Result<PathBuf> {
     if let Ok(dir) = std::env::var("CLAUDE_CONFIG_DIR") {

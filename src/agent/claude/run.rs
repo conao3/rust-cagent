@@ -1,110 +1,29 @@
-use std::env;
+use std::path::Path;
 
-use rand::RngExt;
+use crate::session::{fifo, store};
 
-use crate::server as launcher_server;
-
-use super::{pty, server, session};
-
-fn generate_session_id() -> String {
-    let mut rng = rand::rng();
-    format!("{:08x}", rng.random::<u32>())
-}
-
-pub fn launch_session(
-    claude_command: &str,
-    claude_config_dir: Option<&str>,
-    initial_prompt: Option<&str>,
-) -> anyhow::Result<String> {
-    spawn_session(
-        &generate_session_id(),
-        claude_command,
-        claude_config_dir,
-        initial_prompt,
-    )
-}
-
-pub fn launch_session_with_id(
-    session_id: &str,
-    claude_command: &str,
-    claude_config_dir: Option<&str>,
-    initial_prompt: Option<&str>,
-) -> anyhow::Result<String> {
-    spawn_session(
-        session_id,
-        claude_command,
-        claude_config_dir,
-        initial_prompt,
-    )
-}
-
-pub fn respawn_session(
-    session_id: &str,
-    claude_command: &str,
-    claude_config_dir: Option<&str>,
-    initial_prompt: Option<&str>,
-) -> anyhow::Result<String> {
-    server::force_kill_session(session_id);
-    spawn_session(
-        session_id,
-        claude_command,
-        claude_config_dir,
-        initial_prompt,
-    )
-}
-
-fn spawn_session(
-    session_id: &str,
-    claude_command: &str,
-    claude_config_dir: Option<&str>,
-    initial_prompt: Option<&str>,
-) -> anyhow::Result<String> {
-    let session_id = session_id.to_string();
-
-    server::create_session_dir(&session_id)?;
-
-    let mut args = vec![
-        "session".to_string(),
-        "run-session".to_string(),
-        "--agent".to_string(),
-        "claude".to_string(),
-        "--session-id".to_string(),
-        session_id.clone(),
-        "--agent-command".to_string(),
-        claude_command.to_string(),
-    ];
-    if let Some(dir) = claude_config_dir {
-        args.extend(["--claude-config-dir".to_string(), dir.to_string()]);
-    }
-    if let Some(prompt) = initial_prompt {
-        args.extend(["--initial-prompt".to_string(), prompt.to_string()]);
-    }
-    launcher_server::spawn_via_server(args)?;
-
-    Ok(session_id)
-}
+use super::{pty, session};
 
 pub async fn run_server(
     session_id: &str,
     claude_command: &str,
     claude_config_dir: Option<&str>,
     initial_prompt: Option<&str>,
+    cwd: &Path,
 ) -> anyhow::Result<()> {
-    let cwd = env::current_dir()?;
+    let send_fifo_path = store::message_send_fifo_path(session_id)?;
+    let receive_fifo_path = store::message_receive_fifo_path(session_id)?;
 
-    let send_fifo_path = server::message_send_fifo_path(session_id);
-    let receive_fifo_path = server::message_receive_fifo_path(session_id);
+    store::write_meta(session_id, cwd)?;
 
-    server::write_meta(session_id, &cwd)?;
+    let handle = pty::spawn_claude(cwd, claude_command, initial_prompt)?;
 
-    let handle = pty::spawn_claude(&cwd, claude_command, initial_prompt)?;
-
-    server::start_fifo_reader(&send_fifo_path, handle.input_tx.clone());
+    fifo::start_pty_fifo_reader(&send_fifo_path, handle.input_tx.clone());
 
     drop(handle.output_rx);
 
     let (session_tx, session_rx) = tokio::sync::mpsc::unbounded_channel();
-    let session_cwd = cwd.clone();
+    let session_cwd = cwd.to_path_buf();
     let session_config_dir = claude_config_dir.map(std::path::PathBuf::from);
     tokio::task::spawn_blocking(move || {
         if let Err(e) = session::watch_session(&session_cwd, session_config_dir, session_tx) {
@@ -112,7 +31,7 @@ pub async fn run_server(
         }
     });
 
-    let _broadcast_tx = server::start_fifo_broadcast(receive_fifo_path, session_rx);
+    let _broadcast_tx = fifo::start_fifo_broadcast(receive_fifo_path, session_rx);
 
     let mut child_exited = handle.child_exited;
     match (&mut child_exited).await {
@@ -121,7 +40,7 @@ pub async fn run_server(
         Err(_) => tracing::error!("child_exited channel dropped"),
     }
 
-    server::cleanup_session_dir(session_id);
+    store::cleanup_session_dir(session_id);
 
     Ok(())
 }

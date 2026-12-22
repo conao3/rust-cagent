@@ -2,11 +2,15 @@ mod error;
 mod grammar;
 mod output;
 
+use std::path::PathBuf;
+
 use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::agent::claude::server as session_store;
+use crate::session::{
+    self, SessionAgent, SpawnSessionOptions, fifo as session_fifo, store as session_store,
+};
 use error::{Error, Result, other, parameter, target};
 use output::{OutputFormat, Response};
 
@@ -102,6 +106,13 @@ impl Agent {
             Agent::Codex => "codex",
         }
     }
+
+    fn to_session_agent(self) -> SessionAgent {
+        match self {
+            Agent::Claude => SessionAgent::Claude,
+            Agent::Codex => SessionAgent::Codex,
+        }
+    }
 }
 
 #[derive(Args)]
@@ -118,6 +129,9 @@ struct AgentArgs {
     /// Prompt sent when the session starts
     #[arg(long)]
     initial_prompt: Option<String>,
+    /// Working directory of the session (defaults to current directory)
+    #[arg(long)]
+    cwd: Option<PathBuf>,
 }
 
 impl AgentArgs {
@@ -136,6 +150,14 @@ impl AgentArgs {
         if self.agent_command().trim().is_empty() {
             return Err(parameter("--agent-command must not be blank"));
         }
+        if let Some(ref cwd) = self.cwd {
+            if cwd.as_os_str().is_empty() {
+                return Err(parameter("--cwd must not be empty"));
+            }
+            if cwd.to_string_lossy().contains('\0') {
+                return Err(parameter("--cwd must not contain a NUL byte"));
+            }
+        }
         for (option, value) in [
             ("--agent-command", self.agent_command.as_deref()),
             ("--claude-config-dir", self.claude_config_dir.as_deref()),
@@ -146,6 +168,20 @@ impl AgentArgs {
             }
         }
         Ok(())
+    }
+
+    fn resolve_cwd(&self) -> Result<PathBuf> {
+        let dir = match &self.cwd {
+            Some(dir) => dir.clone(),
+            None => std::env::current_dir().map_err(|e| other(e.to_string()))?,
+        };
+        if !dir.is_dir() {
+            return Err(parameter(format!(
+                "--cwd is not an existing directory: {}",
+                dir.display()
+            )));
+        }
+        Ok(dir)
     }
 }
 
@@ -279,7 +315,7 @@ fn validate_session_id(session_id: &str) -> Result<()> {
 
 fn require_session(session_id: &str) -> Result<()> {
     validate_session_id(session_id)?;
-    if session_store::session_exists(session_id) {
+    if session_store::session_exists(session_id).map_err(failed)? {
         Ok(())
     } else {
         Err(target(format!("session not found: {session_id}")))
@@ -292,6 +328,31 @@ fn require_server() -> Result<()> {
         None => Err(target(
             "server is not running. start it with `cagent server start-server`",
         )),
+    }
+}
+
+pub(crate) fn validate_spawn_argv(argv: &[String]) -> std::result::Result<Option<PathBuf>, String> {
+    if argv.len() < 2 || argv[0] != "session" || argv[1] != "run-session" {
+        return Err("only `session run-session` is allowed".to_string());
+    }
+    let full_argv = std::iter::once("cagent".to_string()).chain(argv.iter().cloned());
+    let cli = Cli::try_parse_from(full_argv)
+        .map_err(|error| format!("invalid run-session arguments: {error}"))?;
+    match cli.command {
+        Command::Session(SessionCommand::Run(args)) => {
+            validate_session_id(&args.session_id).map_err(|e| e.to_string())?;
+            args.agent.validate().map_err(|e| e.to_string())?;
+            if let Some(ref cwd) = args.agent.cwd
+                && !cwd.is_dir()
+            {
+                return Err(format!(
+                    "working directory is not an existing directory: {}",
+                    cwd.display()
+                ));
+            }
+            Ok(args.agent.cwd)
+        }
+        _ => Err("only `session run-session` is allowed".to_string()),
     }
 }
 
@@ -333,6 +394,9 @@ async fn run() -> Result<()> {
                 if let Some(id) = &args.session_id {
                     validate_session_id(id)?;
                 }
+                if args.agent.cwd.is_some() {
+                    let _ = args.agent.resolve_cwd()?;
+                }
                 (
                     "create-session",
                     to_value(&DryRunOutput {
@@ -348,33 +412,19 @@ async fn run() -> Result<()> {
                 if let Some(id) = &args.session_id {
                     validate_session_id(id)?;
                 }
+                let cwd = args.agent.resolve_cwd()?;
                 require_server()?;
                 let agent = &args.agent;
-                let session_id = match (agent.agent, args.session_id.as_deref()) {
-                    (Agent::Claude, Some(session_id)) => {
-                        crate::agent::claude::run::launch_session_with_id(
-                            session_id,
-                            agent.agent_command(),
-                            agent.claude_config_dir.as_deref(),
-                            agent.initial_prompt.as_deref(),
-                        )
-                    }
-                    (Agent::Claude, None) => crate::agent::claude::run::launch_session(
-                        agent.agent_command(),
-                        agent.claude_config_dir.as_deref(),
-                        agent.initial_prompt.as_deref(),
-                    ),
-                    (Agent::Codex, Some(session_id)) => {
-                        crate::agent::codex::run::launch_session_with_id(
-                            session_id,
-                            agent.agent_command(),
-                            agent.initial_prompt.as_deref(),
-                        )
-                    }
-                    (Agent::Codex, None) => crate::agent::codex::run::launch_session(
-                        agent.agent_command(),
-                        agent.initial_prompt.as_deref(),
-                    ),
+                let opts = SpawnSessionOptions {
+                    agent: agent.agent.to_session_agent(),
+                    agent_command: agent.agent_command(),
+                    claude_config_dir: agent.claude_config_dir.as_deref(),
+                    initial_prompt: agent.initial_prompt.as_deref(),
+                    cwd: &cwd,
+                };
+                let session_id = match args.session_id.as_deref() {
+                    Some(session_id) => session::launch_session_with_id(session_id, &opts),
+                    None => session::launch_session(&opts),
                 }
                 .map_err(failed)?;
                 (
@@ -388,6 +438,7 @@ async fn run() -> Result<()> {
             SessionCommand::Run(args) => {
                 validate_session_id(&args.session_id)?;
                 args.agent.validate()?;
+                let cwd = args.agent.resolve_cwd()?;
                 let agent = &args.agent;
                 match agent.agent {
                     Agent::Claude => {
@@ -396,6 +447,7 @@ async fn run() -> Result<()> {
                             agent.agent_command(),
                             agent.claude_config_dir.as_deref(),
                             agent.initial_prompt.as_deref(),
+                            &cwd,
                         )
                         .await
                     }
@@ -404,6 +456,7 @@ async fn run() -> Result<()> {
                             &args.session_id,
                             agent.agent_command(),
                             agent.initial_prompt.as_deref(),
+                            &cwd,
                         )
                         .await
                     }
@@ -433,6 +486,7 @@ async fn run() -> Result<()> {
             SessionCommand::Kill(args) => {
                 require_session(&args.session_id)?;
                 if !session_store::session_dir(&args.session_id)
+                    .map_err(failed)?
                     .join("meta.json")
                     .exists()
                 {
@@ -449,14 +503,14 @@ async fn run() -> Result<()> {
             }
             SessionCommand::Attach(args) => {
                 require_session(&args.session_id)?;
-                crate::agent::claude::attach::run(&args.session_id)
+                session_fifo::attach_session(&args.session_id)
                     .await
                     .map_err(failed)?;
                 return Ok(());
             }
             SessionCommand::SendPrompt(args) => {
                 require_session(&args.session_id)?;
-                crate::agent::claude::send::run(&args.session_id, &args.prompt).map_err(failed)?;
+                session_fifo::send_prompt(&args.session_id, &args.prompt).map_err(failed)?;
                 (
                     "send-prompt",
                     to_value(&SendPromptOutput {
@@ -572,6 +626,8 @@ mod tests {
             "1234abcd",
             "--agent-command",
             "codex",
+            "--cwd",
+            "/tmp",
             "--initial-prompt",
             "hi",
         ]);
@@ -580,6 +636,10 @@ mod tests {
                 assert!(args.agent.agent == Agent::Codex);
                 assert_eq!(args.session_id, "1234abcd");
                 assert_eq!(args.agent.agent_command(), "codex");
+                assert_eq!(
+                    args.agent.cwd.as_deref(),
+                    Some(std::path::Path::new("/tmp"))
+                );
                 assert_eq!(args.agent.initial_prompt.as_deref(), Some("hi"));
             }
             _ => panic!("unexpected command"),

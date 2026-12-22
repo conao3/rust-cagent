@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -12,8 +13,9 @@ use tokio::io::AsyncBufReadExt;
 use tokio::sync::RwLock;
 use tokio::task::AbortHandle;
 
-use crate::agent::claude::{run as claude_run, server, session};
-use crate::agent::codex::run as codex_run;
+use crate::session::{
+    self, SessionAgent, SpawnSessionOptions, message as session_message, store as session_store,
+};
 
 use super::config::{self, AgentType};
 use super::format;
@@ -24,6 +26,9 @@ struct ClaudeCommand(Arc<String>);
 
 #[derive(Clone)]
 struct CodexCommand(Arc<String>);
+
+#[derive(Clone)]
+struct WorkingDir(Arc<PathBuf>);
 
 fn request_error_kind(error: &RequestError) -> &'static str {
     match error {
@@ -70,14 +75,26 @@ where
     unreachable!()
 }
 
+fn resolve_working_dir(configured: Option<PathBuf>) -> anyhow::Result<PathBuf> {
+    match configured {
+        Some(wd) => {
+            anyhow::ensure!(
+                wd.is_dir(),
+                "Telegram working_dir is not an existing directory: {}",
+                wd.display()
+            );
+            Ok(wd)
+        }
+        None => Ok(std::env::current_dir()?),
+    }
+}
+
 pub async fn start() -> anyhow::Result<()> {
     tracing::info!("telegram bot starting");
     let cfg = config::load()?;
 
-    if let Some(ref wd) = cfg.telegram.working_dir {
-        tracing::info!("changing working directory to {}", wd.display());
-        std::env::set_current_dir(wd)?;
-    }
+    let working_dir = WorkingDir(Arc::new(resolve_working_dir(cfg.telegram.working_dir)?));
+    tracing::info!("Telegram session working_dir: {}", working_dir.0.display());
 
     let agent_type: Arc<AgentType> = Arc::new(cfg.agent);
     let claude_command = ClaudeCommand(Arc::new(
@@ -92,8 +109,8 @@ pub async fn start() -> anyhow::Result<()> {
     ));
 
     let bot = Bot::new(&cfg.telegram.token);
-    let session_map =
-        SessionMap::load(crate::server::server_state_dir().join("telegram-mapping.json"))?;
+    let state_dir = crate::server::server_state_dir()?;
+    let session_map = SessionMap::load(state_dir.join("telegram-mapping.json"))?;
     anyhow::ensure!(
         !has_webhook(|| async { bot.get_webhook_info().await.map(|info| info.url.is_some()) })
             .await?,
@@ -114,6 +131,7 @@ pub async fn start() -> anyhow::Result<()> {
             claude_command,
             claude_config_dir,
             codex_command,
+            working_dir,
             session_map,
             active_subscribers,
             bot.clone()
@@ -141,43 +159,29 @@ pub async fn start() -> anyhow::Result<()> {
     Ok(())
 }
 
-fn dispatch_launch(
+fn spawn_options<'a>(
     agent_type: &AgentType,
-    session_id: &str,
-    claude_command: &str,
-    claude_config_dir: Option<&str>,
-    codex_command: &str,
-    initial_prompt: Option<&str>,
-) -> anyhow::Result<String> {
+    claude_command: &'a str,
+    claude_config_dir: Option<&'a str>,
+    codex_command: &'a str,
+    initial_prompt: Option<&'a str>,
+    cwd: &'a Path,
+) -> SpawnSessionOptions<'a> {
     match agent_type {
-        AgentType::Claude => claude_run::launch_session_with_id(
-            session_id,
-            claude_command,
+        AgentType::Claude => SpawnSessionOptions {
+            agent: SessionAgent::Claude,
+            agent_command: claude_command,
             claude_config_dir,
             initial_prompt,
-        ),
-        AgentType::Codex => {
-            codex_run::launch_session_with_id(session_id, codex_command, initial_prompt)
-        }
-    }
-}
-
-fn dispatch_respawn(
-    agent_type: &AgentType,
-    session_id: &str,
-    claude_command: &str,
-    claude_config_dir: Option<&str>,
-    codex_command: &str,
-    initial_prompt: Option<&str>,
-) -> anyhow::Result<String> {
-    match agent_type {
-        AgentType::Claude => claude_run::respawn_session(
-            session_id,
-            claude_command,
-            claude_config_dir,
+            cwd,
+        },
+        AgentType::Codex => SpawnSessionOptions {
+            agent: SessionAgent::Codex,
+            agent_command: codex_command,
+            claude_config_dir: None,
             initial_prompt,
-        ),
-        AgentType::Codex => codex_run::respawn_session(session_id, codex_command, initial_prompt),
+            cwd,
+        },
     }
 }
 
@@ -189,6 +193,7 @@ async fn handle_message(
     claude_command: ClaudeCommand,
     claude_config_dir: Arc<Option<String>>,
     codex_command: CodexCommand,
+    working_dir: WorkingDir,
     session_map: SessionMap,
     active_subscribers: Arc<RwLock<HashMap<String, AbortHandle>>>,
 ) -> anyhow::Result<()> {
@@ -207,22 +212,24 @@ async fn handle_message(
             handle.abort();
         }
         {
-            let (at, sid, cc, ccd, coc) = (
+            let (at, sid, cc, ccd, coc, wd) = (
                 agent_type.clone(),
                 derived_session_id.clone(),
                 claude_command.0.clone(),
                 claude_config_dir.clone(),
                 codex_command.0.clone(),
+                working_dir.0.clone(),
             );
             tokio::task::spawn_blocking(move || {
-                dispatch_respawn(
+                let opts = spawn_options(
                     &at,
-                    &sid,
                     &cc,
                     (*ccd).as_deref(),
                     &coc,
                     Some("session renewed"),
-                )
+                    &wd,
+                );
+                session::respawn_session(&sid, &opts)
             })
             .await??
         };
@@ -256,21 +263,23 @@ async fn handle_message(
     let _ = typing_req.await;
 
     let session_id = derived_session_id;
-    let is_new_session = !server::session_dir(&session_id).exists();
+    let is_new_session = !session_store::session_dir(&session_id)?.exists();
     tracing::debug!(is_new_session, "checked Telegram session");
     if is_new_session {
         tracing::debug!("launching Telegram session");
         {
-            let (at, sid, cc, ccd, coc, txt) = (
+            let (at, sid, cc, ccd, coc, txt, wd) = (
                 agent_type.clone(),
                 session_id.clone(),
                 claude_command.0.clone(),
                 claude_config_dir.clone(),
                 codex_command.0.clone(),
                 text.clone(),
+                working_dir.0.clone(),
             );
             tokio::task::spawn_blocking(move || {
-                dispatch_launch(&at, &sid, &cc, (*ccd).as_deref(), &coc, Some(&txt))
+                let opts = spawn_options(&at, &cc, (*ccd).as_deref(), &coc, Some(&txt), &wd);
+                session::launch_session_with_id(&sid, &opts)
             })
             .await??
         };
@@ -293,7 +302,7 @@ async fn handle_message(
     }
 
     if !is_new_session {
-        let fifo_path = server::message_send_fifo_path(&session_id);
+        let fifo_path = session_store::message_send_fifo_path(&session_id)?;
 
         tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
             let mut fifo = std::fs::OpenOptions::new().write(true).open(&fifo_path)?;
@@ -321,7 +330,14 @@ fn spawn_output_subscriber(
     ready_tx: tokio::sync::oneshot::Sender<()>,
 ) -> AbortHandle {
     let handle = tokio::spawn(async move {
-        let recv_fifo_path = server::message_receive_fifo_path(&session_id);
+        let recv_fifo_path = match session_store::message_receive_fifo_path(&session_id) {
+            Ok(path) => path,
+            Err(error) => {
+                tracing::warn!(%error, "could not resolve Telegram session output path");
+                let _ = ready_tx.send(());
+                return;
+            }
+        };
 
         for _ in 0..60 {
             if recv_fifo_path.exists() {
@@ -372,19 +388,19 @@ fn spawn_output_subscriber(
                 continue;
             }
 
-            let parsed: Result<session::SessionMessage, _> = serde_json::from_str(&line);
+            let parsed: Result<session_message::SessionMessage, _> = serde_json::from_str(&line);
             let text = match parsed {
-                Ok(session::SessionMessage::User { .. }) => {
+                Ok(session_message::SessionMessage::User { .. }) => {
                     typing_active.store(true, std::sync::atomic::Ordering::Relaxed);
                     continue;
                 }
-                Ok(session::SessionMessage::Assistant { message }) => {
+                Ok(session_message::SessionMessage::Assistant { message }) => {
                     typing_active.store(false, std::sync::atomic::Ordering::Relaxed);
                     let texts: Vec<&str> = message
                         .content
                         .iter()
                         .filter_map(|block| match block {
-                            session::ContentBlock::Text { text } => Some(text.as_str()),
+                            session_message::ContentBlock::Text { text } => Some(text.as_str()),
                             _ => None,
                         })
                         .collect();
@@ -467,5 +483,17 @@ mod tests {
             error.to_string(),
             "could not check Telegram webhook: invalid response"
         );
+    }
+
+    #[test]
+    fn resolve_working_dir_does_not_mutate_process_cwd() {
+        let before = std::env::current_dir().expect("cwd");
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let resolved = resolve_working_dir(Some(tmp.path().to_path_buf())).expect("resolve");
+        assert_eq!(resolved, tmp.path());
+        assert_eq!(std::env::current_dir().expect("cwd"), before);
+
+        let missing = tmp.path().join("does-not-exist");
+        assert!(resolve_working_dir(Some(missing)).is_err());
     }
 }

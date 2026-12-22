@@ -2,6 +2,7 @@ mod agent;
 mod cli;
 mod cron;
 mod server;
+mod session;
 mod state_file;
 mod telegram;
 
