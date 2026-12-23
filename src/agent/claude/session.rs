@@ -356,6 +356,8 @@ mod tests {
         // Trigger one more write so `tx.send(...)` sees closed receiver and exits cleanly.
         let mut f = fs::OpenOptions::new().append(true).open(&new_file).unwrap();
         writeln!(f, "{{\"new\":3}}").unwrap();
+        // macOS reports a modification only once the writer closes the file.
+        drop(f);
         tokio::time::timeout(Duration::from_secs(5), done_rx)
             .await
             .expect("watcher must exit once the receiver is dropped")
