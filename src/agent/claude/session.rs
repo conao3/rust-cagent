@@ -338,7 +338,10 @@ mod tests {
 
         let prepared = PreparedSessionWatch::new(&cwd, "claude", Some(&cfg)).expect("prepare");
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let watcher_task = tokio::task::spawn_blocking(move || prepared.run(tx));
+        // Use a plain thread: dropping the runtime waits for `spawn_blocking` tasks, so a failed
+        // assertion below would hang the test forever instead of being reported.
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        std::thread::spawn(move || done_tx.send(prepared.run(tx)));
 
         let new_file = proj_dir.join("new.jsonl");
         fs::write(&new_file, "{\"new\":2}\n").unwrap();
@@ -353,6 +356,10 @@ mod tests {
         // Trigger one more write so `tx.send(...)` sees closed receiver and exits cleanly.
         let mut f = fs::OpenOptions::new().append(true).open(&new_file).unwrap();
         writeln!(f, "{{\"new\":3}}").unwrap();
-        let _ = tokio::time::timeout(Duration::from_secs(2), watcher_task).await;
+        tokio::time::timeout(Duration::from_secs(5), done_rx)
+            .await
+            .expect("watcher must exit once the receiver is dropped")
+            .expect("watcher thread")
+            .expect("watcher result");
     }
 }
