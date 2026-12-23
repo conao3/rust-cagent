@@ -17,6 +17,7 @@ Development guide for contributors and coding agents working on `cagent`.
 - `src/agent/codex/`: JSON-RPC 2.0 `codex app-server` client with request timeouts and notification buffering (`client.rs`, `protocol.rs`) and turn loop (`run.rs`).
 - `src/telegram/`: Config parsing without secret leakage (`config.rs`), deterministic `<chat_id>:<topic_id>` mapping (`mapping.rs`), `/new` reset, stale-session auto-respawn, and chunked message delivery with bounded `RetryAfter` retries (`format.rs`, `bot.rs`).
 - `src/cron/`: Atomic CRUD storage for job definitions in `cron.json` (`storage.rs`).
+- `src/config_dir.rs`: Config directory lookup that honors `XDG_CONFIG_HOME` on every platform.
 - `src/state_file.rs`: Atomic `0600` temp-file write + `sync_all` + rename helper for JSON state files.
 
 See `docs/spec.md` for the full layer contract.

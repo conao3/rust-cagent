@@ -68,10 +68,7 @@ pub fn load_from(path: &Path) -> anyhow::Result<Config> {
 }
 
 pub fn load() -> anyhow::Result<Config> {
-    let path = dirs::config_dir()
-        .ok_or_else(|| anyhow::anyhow!("config dir not found"))?
-        .join("cagent")
-        .join("config.toml");
+    let path = crate::config_dir::cagent_config_dir()?.join("config.toml");
     load_from(&path)
 }
 

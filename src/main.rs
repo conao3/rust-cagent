@@ -1,5 +1,6 @@
 mod agent;
 mod cli;
+mod config_dir;
 mod cron;
 mod server;
 mod session;

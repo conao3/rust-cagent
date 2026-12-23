@@ -18,10 +18,7 @@ struct CronStore {
 }
 
 fn storage_path() -> anyhow::Result<PathBuf> {
-    Ok(dirs::config_dir()
-        .ok_or_else(|| anyhow::anyhow!("config dir not found"))?
-        .join("cagent")
-        .join("cron.json"))
+    Ok(crate::config_dir::cagent_config_dir()?.join("cron.json"))
 }
 
 fn load_at(path: &Path) -> anyhow::Result<CronStore> {
