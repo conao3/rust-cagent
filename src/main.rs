@@ -5,6 +5,8 @@ mod server;
 mod session;
 mod state_file;
 mod telegram;
+#[cfg(test)]
+mod test_support;
 
 #[tokio::main]
 async fn main() {

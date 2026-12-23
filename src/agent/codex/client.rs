@@ -202,8 +202,8 @@ impl CodexClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::write_executable;
     use std::fs;
-    use std::os::unix::fs::PermissionsExt;
 
     #[tokio::test]
     async fn client_sends_jsonrpc_2_0_and_buffers_interleaved_notifications() {
@@ -212,9 +212,9 @@ mod tests {
         let mock = tmp.path().join("mock-codex.sh");
         // Mock server records incoming lines, emits a notification BEFORE the turn/start response,
         // and verifies jsonrpc == 2.0.
-        fs::write(
+        write_executable(
             &mock,
-            format!(
+            &format!(
                 r#"#!/bin/sh
 set -eu
 [ "$1" = "app-server" ]
@@ -241,9 +241,7 @@ done
 "#,
                 log_file.display()
             ),
-        )
-        .unwrap();
-        fs::set_permissions(&mock, fs::Permissions::from_mode(0o755)).unwrap();
+        );
 
         let mut client = CodexClient::spawn(mock.to_str().unwrap(), tmp.path())
             .await
@@ -290,8 +288,7 @@ done
     async fn client_times_out_when_server_hangs_and_surfaces_error_detail_message() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let hang_mock = tmp.path().join("hang-codex.sh");
-        fs::write(&hang_mock, "#!/bin/sh\nsleep 10\n").unwrap();
-        fs::set_permissions(&hang_mock, fs::Permissions::from_mode(0o755)).unwrap();
+        write_executable(&hang_mock, "#!/bin/sh\nsleep 10\n");
 
         let mut client = CodexClient::spawn_with_timeout(
             hang_mock.to_str().unwrap(),
@@ -305,12 +302,10 @@ done
         client.kill().await;
 
         let err_mock = tmp.path().join("err-codex.sh");
-        fs::write(
+        write_executable(
             &err_mock,
             "#!/bin/sh\nIFS= read -r _line\nprintf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32602,\"message\":\"bad params\"}}'\n",
-        )
-        .unwrap();
-        fs::set_permissions(&err_mock, fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let mut client = CodexClient::spawn(err_mock.to_str().unwrap(), tmp.path())
             .await
             .expect("spawn");

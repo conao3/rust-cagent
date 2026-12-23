@@ -368,6 +368,7 @@ pub async fn run_server() -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::write_executable;
     use std::time::{Duration, Instant};
 
     #[tokio::test]
@@ -458,8 +459,7 @@ mod tests {
         fs::create_dir_all(&dir_b).unwrap();
 
         let script = tmp.path().join("fake-cagent.sh");
-        fs::write(&script, "#!/bin/sh\npwd > ./spawned-cwd.txt\n").unwrap();
-        fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        write_executable(&script, "#!/bin/sh\npwd > ./spawned-cwd.txt\n");
 
         let state = AppState {
             exe_path: Arc::new(script),

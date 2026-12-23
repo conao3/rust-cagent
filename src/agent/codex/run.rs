@@ -153,8 +153,8 @@ pub async fn run_server(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::write_executable;
     use std::fs;
-    use std::os::unix::fs::PermissionsExt;
     use std::time::Duration;
     use tokio::io::AsyncBufReadExt;
 
@@ -170,9 +170,9 @@ mod tests {
         // Processes two turns:
         // Turn 1: echoes receipt and completes turn.
         // Turn 2 ("quit"): closes stdout (EOF) mid-turn so worker must exit outer loop & cleanup.
-        fs::write(
+        write_executable(
             &mock,
-            format!(
+            &format!(
                 r#"#!/bin/sh
 set -eu
 turn_count=0
@@ -203,9 +203,7 @@ done
 "#,
                 turn_log.display()
             ),
-        )
-        .unwrap();
-        fs::set_permissions(&mock, fs::Permissions::from_mode(0o755)).unwrap();
+        );
 
         let sid = "codex-e2e";
         let session_dir = store::create_session_dir_at(&root, sid).expect("create dir");

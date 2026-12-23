@@ -109,8 +109,8 @@ pub fn spawn_claude(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::write_executable;
     use std::fs;
-    use std::os::unix::fs::PermissionsExt;
     use std::time::Duration;
 
     #[tokio::test]
@@ -118,12 +118,10 @@ mod tests {
         let tmp = tempfile::tempdir().expect("tempdir");
         let script = tmp.path().join("loud-claude.sh");
         // Write > 1 MiB (32768 * 36 bytes) to stdout so an undrained PTY would deadlock.
-        fs::write(
+        write_executable(
             &script,
             "#!/bin/sh\ni=0\nwhile [ \"$i\" -lt 32768 ]; do\n  printf '0123456789abcdef0123456789abcdef012\\n'\n  i=$((i + 1))\ndone\n",
-        )
-        .unwrap();
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        );
 
         let handle =
             spawn_claude(tmp.path(), script.to_str().unwrap(), None, None).expect("spawn pty");
@@ -142,15 +140,13 @@ mod tests {
         let tmp = tempfile::tempdir().expect("tempdir");
         let script = tmp.path().join("env-claude.sh");
         let out_file = tmp.path().join("recorded-env.txt");
-        fs::write(
+        write_executable(
             &script,
-            format!(
+            &format!(
                 "#!/bin/sh\nprintf '%s' \"$CLAUDE_CONFIG_DIR\" > '{}'\n",
                 out_file.display()
             ),
-        )
-        .unwrap();
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        );
 
         let expected_dir = tmp.path().join("custom-claude-cfg");
         let handle = spawn_claude(
