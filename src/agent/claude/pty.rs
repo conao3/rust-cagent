@@ -37,6 +37,7 @@ pub fn spawn_claude(
     cwd: &Path,
     command: &str,
     claude_config_dir: Option<&str>,
+    conversation_id: &str,
     initial_prompt: Option<&str>,
 ) -> anyhow::Result<PtyHandle> {
     let size = terminal_size();
@@ -45,6 +46,7 @@ pub fn spawn_claude(
 
     let mut cmd = CommandBuilder::new(command);
     cmd.arg("--dangerously-skip-permissions");
+    cmd.args(["--session-id", conversation_id]);
     if let Some(prompt) = initial_prompt {
         cmd.arg(prompt);
     }
@@ -123,8 +125,8 @@ mod tests {
             "#!/bin/sh\ni=0\nwhile [ \"$i\" -lt 32768 ]; do\n  printf '0123456789abcdef0123456789abcdef012\\n'\n  i=$((i + 1))\ndone\n",
         );
 
-        let handle =
-            spawn_claude(tmp.path(), script.to_str().unwrap(), None, None).expect("spawn pty");
+        let handle = spawn_claude(tmp.path(), script.to_str().unwrap(), None, "id", None)
+            .expect("spawn pty");
         drop(handle.output_rx);
 
         let code = tokio::time::timeout(Duration::from_secs(10), handle.child_exited)
@@ -136,14 +138,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn spawn_claude_propagates_claude_config_dir_env() {
+    async fn spawn_claude_passes_config_dir_conversation_id_and_prompt() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let script = tmp.path().join("env-claude.sh");
         let out_file = tmp.path().join("recorded-env.txt");
         write_executable(
             &script,
             &format!(
-                "#!/bin/sh\nprintf '%s' \"$CLAUDE_CONFIG_DIR\" > '{}'\n",
+                "#!/bin/sh\nprintf '%s|%s' \"$CLAUDE_CONFIG_DIR\" \"$*\" > '{}'\n",
                 out_file.display()
             ),
         );
@@ -153,6 +155,7 @@ mod tests {
             tmp.path(),
             script.to_str().unwrap(),
             Some(expected_dir.to_str().unwrap()),
+            "conversation-id",
             Some("initial"),
         )
         .expect("spawn pty");
@@ -166,7 +169,10 @@ mod tests {
         assert_eq!(code, 0);
         assert_eq!(
             fs::read_to_string(&out_file).unwrap(),
-            expected_dir.to_str().unwrap()
+            format!(
+                "{}|--dangerously-skip-permissions --session-id conversation-id initial",
+                expected_dir.display()
+            )
         );
     }
 }

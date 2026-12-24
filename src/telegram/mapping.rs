@@ -20,6 +20,7 @@ impl ConversationKey {
         }
     }
 
+    /// `proofs/Cagent/SessionId.lean` proves that these IDs are valid and never collide.
     pub fn session_id(&self) -> String {
         let topic = self.thread_id.map_or(0, |id| id.0.0);
         format!("{}:{topic}", self.chat_id)

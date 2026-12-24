@@ -1,6 +1,13 @@
 const TELEGRAM_LIMIT: usize = 4096;
 
+/// `proofs/Cagent/Split.lean` models this function and proves that the chunks are non-empty, fit
+/// into the limit, and add up to the text.
 pub fn split_for_telegram(text: &str) -> Vec<&str> {
+    split_with_limit(text, TELEGRAM_LIMIT)
+}
+
+/// The limit must be at least 2, the largest UTF-16 width of a character.
+pub(crate) fn split_with_limit(text: &str, limit: usize) -> Vec<&str> {
     let mut remaining = text;
     let mut chunks = Vec::new();
     while !remaining.is_empty() {
@@ -11,7 +18,7 @@ pub fn split_for_telegram(text: &str) -> Vec<&str> {
             .char_indices()
             .find(|(_, ch)| {
                 units += ch.len_utf16();
-                units > TELEGRAM_LIMIT
+                units > limit
             })
             .map(|(byte, _)| byte);
         let end = match boundary {

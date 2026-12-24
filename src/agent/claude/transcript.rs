@@ -1,12 +1,13 @@
-use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs;
 use std::io::{BufRead, BufReader, ErrorKind, Seek, SeekFrom};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc as std_mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
-use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
+const READ_INTERVAL: Duration = Duration::from_millis(100);
+const LOCATE_INTERVAL: Duration = Duration::from_millis(500);
 
 fn is_executable_file(path: &Path) -> bool {
     fs::metadata(path).is_ok_and(|meta| meta.is_file() && (meta.permissions().mode() & 0o111) != 0)
@@ -103,21 +104,7 @@ fn resolve_claude_config_dir(claude_command: &str) -> anyhow::Result<PathBuf> {
         .join(".claude"))
 }
 
-fn claude_project_dir(
-    cwd: &Path,
-    claude_command: &str,
-    config_dir: Option<&Path>,
-) -> anyhow::Result<PathBuf> {
-    let base = match config_dir {
-        Some(dir) => dir.to_path_buf(),
-        None => resolve_claude_config_dir(claude_command)?,
-    };
-    let cwd_str = cwd.to_string_lossy();
-    let hash = cwd_str.replace(['/', '.'], "-");
-    Ok(base.join("projects").join(hash))
-}
-
-pub fn read_complete_jsonl_lines(path: &Path, offset: u64) -> anyhow::Result<(u64, Vec<String>)> {
+fn read_complete_jsonl_lines(path: &Path, offset: u64) -> anyhow::Result<(u64, Vec<String>)> {
     let mut file = fs::File::open(path)?;
     file.seek(SeekFrom::Start(offset))?;
     let mut reader = BufReader::new(&mut file);
@@ -154,102 +141,78 @@ pub fn read_complete_jsonl_lines(path: &Path, offset: u64) -> anyhow::Result<(u6
     Ok((new_offset, lines))
 }
 
-pub struct PreparedSessionWatch {
-    existing: HashSet<PathBuf>,
-    notify_rx: std_mpsc::Receiver<notify::Result<notify::Event>>,
-    _watcher: RecommendedWatcher,
+/// Follows the transcript of one conversation. Claude names the file after the `--session-id`
+/// it was started with, so no other conversation in the same directory can be picked up.
+pub struct TranscriptTail {
+    projects_dir: PathBuf,
+    file_name: String,
+    path: Option<PathBuf>,
+    offset: u64,
 }
 
-impl PreparedSessionWatch {
+impl TranscriptTail {
     pub fn new(
-        cwd: &Path,
         claude_command: &str,
         claude_config_dir: Option<&Path>,
+        conversation_id: &str,
     ) -> anyhow::Result<Self> {
-        let dir = claude_project_dir(cwd, claude_command, claude_config_dir)?;
-        tracing::info!("watching session dir: {}", dir.display());
-
-        if !dir.exists() {
-            fs::create_dir_all(&dir)?;
-        }
-
-        let (notify_tx, notify_rx) = std_mpsc::channel();
-        let mut watcher = notify::recommended_watcher(notify_tx)?;
-        // Register the filesystem watch before snapshotting existing files so a fast child
-        // process spawned afterward cannot create a `.jsonl` file unnoticed in between.
-        watcher.watch(&dir, RecursiveMode::NonRecursive)?;
-
-        let existing: HashSet<PathBuf> = fs::read_dir(&dir)?
-            .filter_map(|e| e.ok())
-            .map(|e| e.path())
-            .filter(|p| p.extension().is_some_and(|ext| ext == "jsonl"))
-            .collect();
-
+        let config_dir = match claude_config_dir {
+            Some(dir) => dir.to_path_buf(),
+            None => resolve_claude_config_dir(claude_command)?,
+        };
         Ok(Self {
-            existing,
-            notify_rx,
-            _watcher: watcher,
+            projects_dir: config_dir.join("projects"),
+            file_name: format!("{conversation_id}.jsonl"),
+            path: None,
+            offset: 0,
         })
     }
 
-    pub fn run(self, tx: tokio::sync::mpsc::UnboundedSender<String>) -> anyhow::Result<()> {
-        let Self {
-            existing,
-            notify_rx,
-            _watcher,
-        } = self;
+    /// Searches every project directory because Claude derives their names from the working
+    /// directory by rules of its own.
+    fn locate(&self) -> Option<PathBuf> {
+        fs::read_dir(&self.projects_dir)
+            .ok()?
+            .filter_map(|entry| Some(entry.ok()?.path().join(&self.file_name)))
+            .find(|path| path.is_file())
+    }
 
-        let mut offsets: HashMap<PathBuf, u64> = HashMap::new();
-        let mut target_file: Option<PathBuf> = None;
-
-        for event in notify_rx {
-            let event = match event {
-                Ok(e) => e,
-                Err(e) => {
-                    tracing::warn!("notify error: {e}");
-                    continue;
-                }
-            };
-
-            match event.kind {
-                EventKind::Create(_) | EventKind::Modify(_) => {}
-                _ => continue,
-            }
-
-            for path in event.paths {
-                if path.extension().is_none_or(|ext| ext != "jsonl") {
-                    continue;
-                }
-
-                if existing.contains(&path) && target_file.is_none() {
-                    continue;
-                }
-
-                if target_file.is_none() {
-                    tracing::info!("tracking new session file: {}", path.display());
-                    target_file = Some(path.clone());
-                } else if target_file.as_ref() != Some(&path) {
-                    continue;
-                }
-
-                let offset = offsets.get(&path).copied().unwrap_or(0);
-                match read_complete_jsonl_lines(&path, offset) {
-                    Ok((new_offset, lines)) => {
-                        for line in lines {
-                            if tx.send(line).is_err() {
-                                return Ok(());
-                            }
-                        }
-                        offsets.insert(path, new_offset);
-                    }
-                    Err(e) => {
-                        tracing::warn!("failed to read {}: {e}", path.display());
-                    }
-                }
-            }
+    fn read_new_lines(&mut self) -> anyhow::Result<Vec<String>> {
+        if self.path.is_none() {
+            self.path = self.locate();
         }
+        let Some(path) = &self.path else {
+            return Ok(Vec::new());
+        };
+        let (offset, lines) = read_complete_jsonl_lines(path, self.offset)?;
+        self.offset = offset;
+        Ok(lines)
+    }
 
-        Ok(())
+    /// Sends transcript lines until `stop` is set or the receiver is dropped. Lines written
+    /// before `stop` was set are still delivered.
+    pub fn run(mut self, stop: &AtomicBool, tx: &tokio::sync::mpsc::UnboundedSender<String>) {
+        loop {
+            let stopping = stop.load(Ordering::Acquire);
+            match self.read_new_lines() {
+                Ok(lines) => {
+                    for line in lines {
+                        if tx.send(line).is_err() {
+                            return;
+                        }
+                    }
+                }
+                Err(error) => tracing::warn!("failed to read Claude transcript: {error}"),
+            }
+            if stopping {
+                return;
+            }
+            std::thread::sleep(if self.path.is_some() {
+                READ_INTERVAL
+            } else {
+                LOCATE_INTERVAL
+            });
+        }
     }
 }
 
@@ -257,7 +220,6 @@ impl PreparedSessionWatch {
 mod tests {
     use super::*;
     use std::io::Write;
-    use std::time::Duration;
 
     #[test]
     fn resolves_custom_wrapper_chain_via_path_without_which() {
@@ -323,45 +285,5 @@ mod tests {
         let (offset, lines) = read_complete_jsonl_lines(&jsonl, offset).unwrap();
         assert_eq!(lines, vec!["{\"type\":\"user\",\"done\":true}"]);
         assert_eq!(offset, fs::metadata(&jsonl).unwrap().len());
-    }
-
-    #[tokio::test]
-    async fn prepared_watch_ignores_preexisting_and_streams_post_prepare_jsonl() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let cwd = tmp.path().join("workspace");
-        let cfg = tmp.path().join("claude-cfg");
-        fs::create_dir_all(&cwd).unwrap();
-
-        let proj_dir = claude_project_dir(&cwd, "claude", Some(&cfg)).unwrap();
-        fs::create_dir_all(&proj_dir).unwrap();
-        fs::write(proj_dir.join("old.jsonl"), "{\"old\":1}\n").unwrap();
-
-        let prepared = PreparedSessionWatch::new(&cwd, "claude", Some(&cfg)).expect("prepare");
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        // Use a plain thread: dropping the runtime waits for `spawn_blocking` tasks, so a failed
-        // assertion below would hang the test forever instead of being reported.
-        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-        std::thread::spawn(move || done_tx.send(prepared.run(tx)));
-
-        let new_file = proj_dir.join("new.jsonl");
-        fs::write(&new_file, "{\"new\":2}\n").unwrap();
-
-        let received = tokio::time::timeout(Duration::from_secs(5), rx.recv())
-            .await
-            .expect("watcher event timeout")
-            .expect("channel item");
-        assert_eq!(received, "{\"new\":2}");
-
-        drop(rx);
-        // Trigger one more write so `tx.send(...)` sees closed receiver and exits cleanly.
-        let mut f = fs::OpenOptions::new().append(true).open(&new_file).unwrap();
-        writeln!(f, "{{\"new\":3}}").unwrap();
-        // macOS reports a modification only once the writer closes the file.
-        drop(f);
-        tokio::time::timeout(Duration::from_secs(5), done_rx)
-            .await
-            .expect("watcher must exit once the receiver is dropped")
-            .expect("watcher thread")
-            .expect("watcher result");
     }
 }

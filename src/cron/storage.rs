@@ -5,11 +5,40 @@ use std::path::{Path, PathBuf};
 use rand::RngExt;
 use serde::{Deserialize, Serialize};
 
+use crate::session::SessionAgent;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CronJob {
     pub id: String,
     pub cron: String,
     pub prompt: String,
+    /// `None` follows `agent` in config.toml.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<SessionAgent>,
+    /// `None` uses a session of the job's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    /// `None` uses the working directory of the server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+}
+
+impl CronJob {
+    /// Session that receives the prompt. It is the same for every run, so a schedule never
+    /// accumulates sessions.
+    pub fn target_session_id(&self) -> String {
+        self.session_id
+            .clone()
+            .unwrap_or_else(|| format!("cron-{}", self.id))
+    }
+}
+
+pub struct NewCronJob {
+    pub cron: String,
+    pub prompt: String,
+    pub agent: Option<SessionAgent>,
+    pub session_id: Option<String>,
+    pub cwd: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Default)]
@@ -44,20 +73,23 @@ fn generate_id(store: &CronStore) -> String {
     }
 }
 
-pub fn add_at(path: &Path, cron_expr: &str, prompt: &str) -> anyhow::Result<String> {
+pub fn add_at(path: &Path, new: NewCronJob) -> anyhow::Result<CronJob> {
     let mut store = load_at(path)?;
-    let id = generate_id(&store);
-    store.jobs.push(CronJob {
-        id: id.clone(),
-        cron: cron_expr.to_string(),
-        prompt: prompt.to_string(),
-    });
+    let job = CronJob {
+        id: generate_id(&store),
+        cron: new.cron,
+        prompt: new.prompt,
+        agent: new.agent,
+        session_id: new.session_id,
+        cwd: new.cwd,
+    };
+    store.jobs.push(job.clone());
     save_at(path, &store)?;
-    Ok(id)
+    Ok(job)
 }
 
-pub fn add(cron_expr: &str, prompt: &str) -> anyhow::Result<String> {
-    add_at(&storage_path()?, cron_expr, prompt)
+pub fn add(new: NewCronJob) -> anyhow::Result<CronJob> {
+    add_at(&storage_path()?, new)
 }
 
 pub fn list_at(path: &Path) -> anyhow::Result<Vec<CronJob>> {
@@ -87,24 +119,45 @@ pub fn remove(job_id: &str) -> anyhow::Result<()> {
 mod tests {
     use super::*;
 
+    fn new_job() -> NewCronJob {
+        NewCronJob {
+            cron: "*/5 * * * *".to_string(),
+            prompt: "hello".to_string(),
+            agent: Some(SessionAgent::Codex),
+            session_id: Some("-42:8".to_string()),
+            cwd: Some("/work".to_string()),
+        }
+    }
+
     #[test]
     fn add_list_remove_roundtrip_with_8_digit_hex_id() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let path = tmp.path().join("cagent/cron.json");
 
-        let id = add_at(&path, "*/5 * * * *", "hello").expect("add");
-        assert_eq!(id.len(), 8);
-        assert!(id.chars().all(|c| c.is_ascii_hexdigit()));
+        let job = add_at(&path, new_job()).expect("add");
+        assert_eq!(job.id.len(), 8);
+        assert!(job.id.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_eq!(job.target_session_id(), "-42:8");
+        assert_eq!(list_at(&path).expect("list"), std::slice::from_ref(&job));
 
-        let jobs = list_at(&path).expect("list");
-        assert_eq!(jobs.len(), 1);
-        assert_eq!(jobs[0].id, id);
-        assert_eq!(jobs[0].cron, "*/5 * * * *");
-        assert_eq!(jobs[0].prompt, "hello");
-
-        remove_at(&path, &id).expect("remove");
+        remove_at(&path, &job.id).expect("remove");
         let jobs = list_at(&path).expect("list after remove");
         assert!(jobs.is_empty());
+    }
+
+    #[test]
+    fn definitions_without_a_target_use_a_session_of_their_own() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("cron.json");
+        fs::write(
+            &path,
+            r#"{"jobs":[{"id":"0a1b2c3d","cron":"0 9 * * *","prompt":"status"}]}"#,
+        )
+        .unwrap();
+        let jobs = list_at(&path).expect("list");
+        assert_eq!(jobs[0].agent, None);
+        assert_eq!(jobs[0].cwd, None);
+        assert_eq!(jobs[0].target_session_id(), "cron-0a1b2c3d");
     }
 
     #[test]
@@ -124,7 +177,7 @@ mod tests {
         fs::write(&path, damaged).unwrap();
 
         assert!(list_at(&path).is_err());
-        assert!(add_at(&path, "*/5 * * * *", "status").is_err());
+        assert!(add_at(&path, new_job()).is_err());
         assert!(remove_at(&path, "12345678").is_err());
         assert_eq!(fs::read(&path).unwrap(), damaged);
     }

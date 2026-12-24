@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use crate::session::{fifo, message, store};
+use crate::session::{fifo, message, output, store};
 
 use super::client::CodexClient;
 use super::protocol::{Notification, ThreadItem};
@@ -22,7 +22,6 @@ pub async fn run_server_at(
     cwd: &Path,
 ) -> anyhow::Result<()> {
     let send_fifo_path = store::message_send_fifo_path_at(root, session_id);
-    let receive_fifo_path = store::message_receive_fifo_path_at(root, session_id);
 
     store::write_meta_at(root, session_id, cwd)?;
 
@@ -33,14 +32,15 @@ pub async fn run_server_at(
     tracing::info!("Codex thread started");
 
     let (prompt_tx, mut prompt_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
-    fifo::start_prompt_fifo_reader(&send_fifo_path, prompt_tx.clone());
-
+    // Queue the initial prompt first so prompts from the FIFO cannot overtake it.
     if let Some(prompt) = initial_prompt {
         let _ = prompt_tx.send(prompt.to_string());
     }
+    fifo::start_prompt_fifo_reader(&send_fifo_path, prompt_tx);
 
     let (session_tx, session_rx) = tokio::sync::mpsc::unbounded_channel();
-    let _broadcast_handle = fifo::start_fifo_broadcast(receive_fifo_path, session_rx);
+    let output_writer =
+        output::start_output_writer(&store::output_log_path_at(root, session_id), session_rx);
 
     'session: loop {
         let prompt = match prompt_rx.recv().await {
@@ -135,6 +135,8 @@ pub async fn run_server_at(
     }
 
     client.kill().await;
+    drop(session_tx);
+    let _ = output_writer.await;
     store::cleanup_session_dir_at(root, session_id);
 
     Ok(())
@@ -156,7 +158,6 @@ mod tests {
     use crate::test_support::write_executable;
     use std::fs;
     use std::time::Duration;
-    use tokio::io::AsyncBufReadExt;
 
     #[tokio::test]
     async fn multiline_prompt_runs_single_turn_and_worker_exits_on_codex_eof() {
@@ -207,7 +208,6 @@ done
 
         let sid = "codex-e2e";
         let session_dir = store::create_session_dir_at(&root, sid).expect("create dir");
-        let recv_fifo = store::message_receive_fifo_path_at(&root, sid);
 
         let root_clone = root.clone();
         let mock_cmd = mock.to_string_lossy().into_owned();
@@ -216,15 +216,8 @@ done
             run_server_at(&root_clone, sid, &mock_cmd, None, &wd_clone).await
         });
 
-        // Connect read-only subscriber and wait for worker input FIFO reader to open.
-        let recv_file = tokio::time::timeout(
-            Duration::from_secs(3),
-            tokio::fs::OpenOptions::new().read(true).open(&recv_fifo),
-        )
-        .await
-        .expect("open recv timeout")
-        .expect("open recv");
-        let mut recv_lines = tokio::io::BufReader::new(recv_file).lines();
+        let mut tail =
+            output::OutputTail::open_at(&root, sid, output::TailStart::Beginning).expect("tail");
 
         let multiline = "first line\nsecond line\nthird line";
         for _ in 0..50 {
@@ -238,7 +231,7 @@ done
         }
 
         // Expect User message followed by Assistant message for the single multi-line turn.
-        let user_line = tokio::time::timeout(Duration::from_secs(3), recv_lines.next_line())
+        let user_line = tokio::time::timeout(Duration::from_secs(3), tail.next_line())
             .await
             .unwrap()
             .unwrap()
@@ -255,7 +248,7 @@ done
             }
         );
 
-        let asst_line = tokio::time::timeout(Duration::from_secs(3), recv_lines.next_line())
+        let asst_line = tokio::time::timeout(Duration::from_secs(3), tail.next_line())
             .await
             .unwrap()
             .unwrap()
@@ -286,7 +279,7 @@ done
         // Trigger second turn where mock codex closes stdout (EOF).
         fifo::send_prompt_at(&root, sid, "trigger-eof").expect("send second prompt");
 
-        // Worker must exit cleanly and remove the session directory; subscriber must hit EOF.
+        // Worker must exit cleanly and remove the session directory; the subscriber must see the end.
         tokio::time::timeout(Duration::from_secs(3), worker)
             .await
             .expect("worker must exit on codex stdout EOF")
@@ -298,7 +291,7 @@ done
         );
 
         tokio::time::timeout(Duration::from_secs(2), async {
-            while let Some(_line) = recv_lines.next_line().await.unwrap() {}
+            while let Some(_line) = tail.next_line().await.unwrap() {}
         })
         .await
         .expect("subscriber must receive EOF after worker exit");

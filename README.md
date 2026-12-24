@@ -73,7 +73,7 @@ nix profile install github:conao3/rust-cagent
 ### Runtime prerequisites
 
 - `claude` and/or `codex` available in `PATH` (or configured via `--agent-command` / `config.toml`)
-- `~/.config/cagent/config.toml` with a Telegram bot token when running `cagent server start-server`
+- `~/.config/cagent/config.toml` with a `[telegram]` table to use the Telegram responder (optional)
 
 ## Usage
 
@@ -98,10 +98,17 @@ Run the supervisor in the foreground:
 cagent server start-server
 ```
 
-- Stops cleanly on `SIGINT` (`Ctrl-C`) or `SIGTERM` and removes its `flock`-locked PID file `${XDG_STATE_HOME:-~/.local/state}/cagent/server-pid`.
-- Exposes local HTTP endpoints on `http://127.0.0.1:45931` (`GET /health` and `POST /spawn` for `session run-session` workers, reaping child processes on exit).
-- Runs the Telegram bot responder alongside the HTTP supervisor.
+- Stops cleanly on `SIGINT` (`Ctrl-C`) or `SIGTERM` and removes its socket and its `flock`-locked PID file `${XDG_STATE_HOME:-~/.local/state}/cagent/server-pid`.
+- Serves HTTP on the Unix domain socket `${XDG_STATE_HOME:-~/.local/state}/cagent/server.sock` (`GET /health`, and `POST /spawn` for `session run-session` workers, reaping child processes on exit). The socket has mode `0600`, and connections from other users are rejected.
+- Runs the [cron jobs](#cron-jobs).
+- Runs the Telegram bot responder when `config.toml` has a `[telegram]` table. Without the file or the table, the server runs without Telegram. A file with invalid syntax or an incomplete `[telegram]` table stops the startup with an error.
 - Writes structured logs to standard error.
+
+Check the server from a script:
+
+```bash
+curl --unix-socket "${XDG_STATE_HOME:-$HOME/.local/state}/cagent/server.sock" http://localhost/health
+```
 
 ### 2. Create a session
 
@@ -135,17 +142,24 @@ The dry-run summary omits sensitive prompt text, executable paths, and config di
 cagent session list-sessions
 cagent session inspect-session --session-id <session_id>
 cagent session attach-session --session-id <session_id>
+cagent session attach-session --session-id <session_id> --from-end
 cagent session send-prompt --session-id <session_id> --prompt "hello"
 echo "hello" | cagent session send-prompt --session-id <session_id> --prompt file:///dev/stdin
 cagent session kill-session --session-id <session_id>
+cagent session prune-sessions --stale-only
 cagent session prune-sessions
 ```
 
-- `attach-session` streams assistant output messages as JSON lines from the session FIFO and forwards standard input lines to the session until interrupted or the worker exits.
+- `attach-session` prints the session output as JSON lines and forwards standard input lines to the session until interrupted or the worker exits. It starts with the recorded output unless `--from-end` is given. Any number of clients can attach to one session, and each receives every message.
 - `inspect-session` reads local metadata without contacting the server or deleting directories. It reports `Running`, `Stale`, `MissingMetadata`, or `InvalidMetadata` (verifying PID liveness and process identity) and exits `254` when the session directory does not exist.
-- `list-sessions` lists live sessions and removes stale directories whose recorded processes are no longer running.
+- `list-sessions` lists live sessions and changes nothing.
+- `prune-sessions` kills every session and removes all session directories. With `--stale-only` it removes only the directories whose recorded processes are no longer running.
 - `kill-session` and `prune-sessions` verify process group leadership and start-time identity before sending `SIGTERM` (followed by `SIGKILL` if needed) and cleaning up session directories.
-- Set `CAGENT_SESSION_DIR` to an absolute directory path owned by the current user (`0700`) to override the default session root (`/tmp/cagent/session`). Use the same path for both the server and CLI commands.
+- Session directories (`0700`) are created under the first of these roots that applies:
+  1. `CAGENT_SESSION_DIR`, an absolute path
+  2. `$XDG_RUNTIME_DIR/cagent/session`
+  3. `${XDG_STATE_HOME:-~/.local/state}/cagent/session`
+- The server and the CLI must use the same root. A service manager may start the server without `XDG_RUNTIME_DIR`; set `CAGENT_SESSION_DIR` for both in that case. `create-session` fails with a `session root mismatch` error when the roots differ.
 
 ## Telegram integration
 
@@ -159,9 +173,14 @@ codex_command = "codex"
 
 [telegram]
 token = "<BOT_TOKEN>"
+allowed_user_ids = [123456789]
+# allowed_chat_ids = [123456789, -1001234567890]
 # working_dir = "/path/to/workdir"
 ```
 
+- `allowed_user_ids` is required and must not be empty. Agents run without permission prompts, so list only users who may run commands on this machine. Messages from anyone else, and messages without a user such as anonymous group posts, are ignored.
+- `allowed_chat_ids` optionally restricts the bot to the listed chats. Both conditions must hold. The private chat with a user has the same ID as the user.
+- Unknown keys in `[telegram]` are errors. `cagent --debug server start-server` logs the user and chat IDs of ignored messages.
 - Each chat or forum topic maps deterministically to `<chat_id>:<topic_id>` (`0` when outside a topic).
 - Send `/new` in a chat or topic to terminate the current session for that conversation and start a fresh worker under the same conversation key.
 - If a recorded session worker has exited (`Stale`, `MissingMetadata`, or `InvalidMetadata`), the next incoming message automatically cleans up the old directory and respawns the session.
@@ -170,7 +189,7 @@ token = "<BOT_TOKEN>"
 
 ## Cron jobs
 
-Store, list, and delete cron job definitions in `~/.config/cagent/cron.json` (or `$XDG_CONFIG_HOME/cagent/cron.json`):
+`cagent server start-server` sends the prompt of each job on its schedule. Jobs are stored in `~/.config/cagent/cron.json` (or `$XDG_CONFIG_HOME/cagent/cron.json`), and changes apply from the next minute without a restart:
 
 ```bash
 cagent cron-job create-cron-job --cron-expression "*/5 * * * *" --prompt "status"
@@ -178,7 +197,20 @@ cagent cron-job list-cron-jobs
 cagent cron-job delete-cron-job --job-id <job_id>
 ```
 
-Note: `cron-job` currently provides durable atomic CRUD storage for job definitions (`cron.json`); `cagent server start-server` does not execute scheduled jobs automatically yet. Corrupt `cron.json` files return an error (exit code `255`) instead of being silently overwritten.
+Optional flags of `create-cron-job`:
+
+- `--session-id <id>`: session that receives the prompt (defaults to `cron-<job_id>`). A running session gets the prompt as its next input; otherwise the server starts the session with the prompt. The same session is used for every run.
+- `--agent claude|codex`: agent of a session that the job starts (defaults to `agent` in `config.toml`). The commands come from `claude_command` and `codex_command` in `config.toml`.
+- `--cwd <dir>`: working directory of a session that the job starts (defaults to the caller's current directory)
+
+The expression has five numeric fields, `minute hour day-of-month month day-of-week`, evaluated in the server's local time zone:
+
+- Each field is a comma-separated list of `*`, `a`, `a-b`, `*/step`, or `a-b/step`. Names such as `MON` and macros such as `@daily` are not supported.
+- In the day-of-week field, both `0` and `7` mean Sunday.
+- When neither day field starts with `*`, a day that matches either of them is selected.
+- Minutes that pass while the server is stopped or the host is suspended are skipped.
+
+An invalid expression exits with `252`. A corrupt `cron.json` returns an error (exit code `255`) instead of being silently overwritten.
 
 ## Development
 
@@ -188,8 +220,14 @@ make test    # cargo test --all-features
 make fmt     # nix fmt (nixfmt + rustfmt)
 make build   # cargo build
 make run     # cargo run -- server start-server
+make proofs  # build the Lean proofs and compare their test vectors
 nix build .#default
+nix flake check  # package, formatting, and Lean proofs
 ```
+
+`nix develop` provides the toolchain pinned in `rust-toolchain.toml` through `rustup`, together with `rust-analyzer` and Lean 4.
+
+`proofs/` contains Lean 4 models of the Telegram message splitter, the session ID rules, and the cron expression parser, with proofs of their properties. The proofs cover the models. `cargo test` checks the Rust functions against test vectors that the models compute (`proofs/vectors.json`); run `make proof-vectors` after changing a model.
 
 ## Release
 

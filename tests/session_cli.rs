@@ -12,6 +12,7 @@ fn invoke(root: &Path, args: &[&str]) -> Output {
         .env("HOME", root)
         .env("XDG_STATE_HOME", root.join("state"))
         .env("XDG_CONFIG_HOME", root.join("config"))
+        .env("XDG_RUNTIME_DIR", root.join("runtime"))
         .env("CAGENT_SESSION_DIR", root.join("sessions"))
         .env_remove("RUST_LOG")
         .args(args)
@@ -24,6 +25,7 @@ fn invoke_with_stdin(root: &Path, args: &[&str], stdin_bytes: &[u8]) -> Output {
         .env("HOME", root)
         .env("XDG_STATE_HOME", root.join("state"))
         .env("XDG_CONFIG_HOME", root.join("config"))
+        .env("XDG_RUNTIME_DIR", root.join("runtime"))
         .env("CAGENT_SESSION_DIR", root.join("sessions"))
         .env_remove("RUST_LOG")
         .args(args)
@@ -204,6 +206,29 @@ fn cron_job_crud_output_formats_and_corrupt_file_protection() {
         .expect("job id")
         .to_string();
     assert_eq!(job_id.len(), 8);
+    assert_eq!(created["CronJob"]["SessionId"], format!("cron-{job_id}"));
+    assert_eq!(created["CronJob"]["Agent"], Value::Null);
+    assert_eq!(
+        created["CronJob"]["Cwd"],
+        std::env::current_dir().unwrap().to_str().unwrap()
+    );
+
+    for invalid in [
+        ["--cron-expression", "61 * * * *"],
+        ["--session-id", "a/b"],
+        ["--cwd", "/no/such/directory"],
+    ] {
+        let mut args = vec!["cron-job", "create-cron-job", "--prompt", "x"];
+        if invalid[0] != "--cron-expression" {
+            args.extend(["--cron-expression", "* * * * *"]);
+        }
+        args.extend(invalid);
+        assert_eq!(
+            invoke(path, &args).status.code(),
+            Some(252),
+            "must reject {invalid:?}"
+        );
+    }
 
     let populated_table = invoke(path, &["--output", "table", "cron-job", "list-cron-jobs"]);
     assert!(populated_table.status.success());
@@ -254,6 +279,7 @@ fn session_list_kill_prune_and_exit_codes() {
         .env("HOME", path)
         .env("XDG_STATE_HOME", path.join("state"))
         .env("XDG_CONFIG_HOME", path.join("config"))
+        .env("XDG_RUNTIME_DIR", path.join("runtime"))
         .env("CAGENT_SESSION_DIR", "relative/sessions")
         .args(["session", "list-sessions"])
         .output()
@@ -303,7 +329,18 @@ fn session_list_kill_prune_and_exit_codes() {
             }]
         })
     );
-    assert!(!dead_dir.exists());
+    assert!(dead_dir.exists(), "listing must not remove directories");
+    assert_eq!(
+        output_json(invoke(path, &["session", "prune-sessions", "--stale-only"])),
+        json!({
+            "Sessions": [{
+                "SessionId": "dead-1",
+                "Pid": 999_999,
+                "Action": "RemovedStale",
+            }]
+        })
+    );
+    assert!(!dead_dir.exists() && live_dir.exists());
 
     let reaper = std::thread::spawn(move || live_child.wait());
     let killed = output_json(invoke(

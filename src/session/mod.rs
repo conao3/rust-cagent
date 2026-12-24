@@ -1,13 +1,18 @@
 pub mod fifo;
 pub mod message;
+pub mod output;
 pub mod process;
 pub mod store;
 
 use std::path::Path;
 
 use rand::RngExt;
+use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+use store::{SessionInspection, SessionStatus};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum SessionAgent {
     Claude,
     Codex,
@@ -81,9 +86,50 @@ pub fn respawn_session(session_id: &str, opts: &SpawnSessionOptions<'_>) -> anyh
     launch_session_with_id(session_id, opts)
 }
 
+/// How to deliver a prompt to a session that may not exist or may have died.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionDispatchPlan {
+    ReuseRunning,
+    RespawnStale,
+    LaunchNew,
+}
+
+pub fn plan_dispatch(inspection: Option<&SessionInspection>) -> SessionDispatchPlan {
+    match inspection {
+        Some(info) if info.status == SessionStatus::Running => SessionDispatchPlan::ReuseRunning,
+        Some(_) => SessionDispatchPlan::RespawnStale,
+        None => SessionDispatchPlan::LaunchNew,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stale_and_corrupt_sessions_trigger_respawn_while_running_is_reused() {
+        assert_eq!(plan_dispatch(None), SessionDispatchPlan::LaunchNew);
+        for (status, expected) in [
+            (SessionStatus::Running, SessionDispatchPlan::ReuseRunning),
+            (SessionStatus::Stale, SessionDispatchPlan::RespawnStale),
+            (
+                SessionStatus::MissingMetadata,
+                SessionDispatchPlan::RespawnStale,
+            ),
+            (
+                SessionStatus::InvalidMetadata,
+                SessionDispatchPlan::RespawnStale,
+            ),
+        ] {
+            let inspection = SessionInspection {
+                session_id: "-42:0".to_string(),
+                status,
+                pid: Some(1234),
+                cwd: Some("/tmp".to_string()),
+            };
+            assert_eq!(plan_dispatch(Some(&inspection)), expected);
+        }
+    }
 
     #[test]
     fn build_run_session_argv_includes_explicit_cwd_and_optional_flags() {

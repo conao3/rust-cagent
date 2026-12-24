@@ -33,7 +33,6 @@
             src = pkgs.lib.cleanSource ./.;
             cargoLock.lockFile = ./Cargo.lock;
             nativeBuildInputs = [ pkgs.pkg-config ];
-            buildInputs = [ pkgs.aws-lc ];
             meta = {
               inherit (cargoToml.package) description;
               homepage = cargoToml.package.repository;
@@ -50,6 +49,21 @@
 
           checks = {
             build = cagent;
+            # Builds the proofs and checks that the committed test vectors are up to date.
+            proofs =
+              pkgs.runCommand "cagent-proofs"
+                {
+                  src = pkgs.lib.cleanSource ./proofs;
+                  nativeBuildInputs = [ pkgs.lean4 ];
+                }
+                ''
+                  cp -r --no-preserve=mode "$src" proofs
+                  cd proofs
+                  export HOME="$TMPDIR"
+                  lake build --wfail
+                  lake env lean --run Vectors.lean | diff vectors.json -
+                  touch "$out"
+                '';
           };
 
           treefmt = {
@@ -59,11 +73,11 @@
 
           devShells.default = pkgs.mkShell {
             packages = with pkgs; [
-              cargo
-              rustc
-              rustfmt
+              # Listed before rustup, whose rust-analyzer proxy needs an extra component.
               rust-analyzer
-              clippy
+              # Provides the toolchain that rust-toolchain.toml pins, as in CI.
+              rustup
+              lean4
             ];
           };
         };

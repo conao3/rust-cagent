@@ -1,9 +1,13 @@
 mod agent;
 mod cli;
+mod config;
 mod config_dir;
 mod cron;
+#[cfg(test)]
+mod proof_vectors;
 mod server;
 mod session;
+mod state_dir;
 mod state_file;
 mod telegram;
 #[cfg(test)]

@@ -1,25 +1,32 @@
 use std::env;
-use std::ffi::OsStr;
 use std::fs::{self, File};
-use std::io::{Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
-use tokio::net::TcpListener;
+use tokio::net::{UnixListener, UnixStream};
 
+use crate::config::AgentDefaults;
 use crate::session::process::is_pid_alive;
+use crate::session::store::session_root;
+use crate::state_dir::cagent_state_dir;
 
 #[derive(Serialize, Deserialize)]
 struct SpawnRequest {
     argv: Vec<String>,
+    /// Session root the client created the session in. The worker uses the server's root, so a
+    /// mismatch is rejected instead of starting a worker the client cannot see.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    session_root: Option<PathBuf>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -32,52 +39,83 @@ struct SpawnResponse {
 #[derive(Clone)]
 struct AppState {
     exe_path: Arc<PathBuf>,
-}
-
-fn resolve_base_state_dir(
-    xdg_state_home: Option<&OsStr>,
-    dirs_state: Option<PathBuf>,
-    home: Option<&OsStr>,
-) -> anyhow::Result<PathBuf> {
-    if let Some(dir) = xdg_state_home.filter(|d| !d.is_empty()) {
-        let path = PathBuf::from(dir);
-        anyhow::ensure!(
-            path.is_absolute(),
-            "XDG_STATE_HOME must be an absolute path: {}",
-            path.display()
-        );
-        return Ok(path);
-    }
-    if let Some(dir) = dirs_state.filter(|d| d.is_absolute()) {
-        return Ok(dir);
-    }
-    if let Some(home) = home.filter(|h| !h.is_empty()) {
-        let home_path = PathBuf::from(home);
-        anyhow::ensure!(
-            home_path.is_absolute(),
-            "HOME must be an absolute path: {}",
-            home_path.display()
-        );
-        return Ok(home_path.join(".local/state"));
-    }
-    anyhow::bail!("could not determine state directory: set XDG_STATE_HOME or HOME")
-}
-
-pub(crate) fn server_state_dir() -> anyhow::Result<PathBuf> {
-    let base = resolve_base_state_dir(
-        env::var_os("XDG_STATE_HOME").as_deref(),
-        dirs::state_dir(),
-        env::var_os("HOME").as_deref(),
-    )?;
-    Ok(base.join("cagent"))
+    session_root: Arc<PathBuf>,
 }
 
 pub fn server_pid_path_at(state_dir: &Path) -> PathBuf {
     state_dir.join("server-pid")
 }
 
-fn server_addr() -> &'static str {
-    "127.0.0.1:45931"
+pub fn server_socket_path_at(state_dir: &Path) -> PathBuf {
+    state_dir.join("server.sock")
+}
+
+/// Listener that serves only processes of the current user, whatever the permissions of the
+/// directories above the socket are.
+struct OwnerListener {
+    listener: UnixListener,
+    path: PathBuf,
+}
+
+impl OwnerListener {
+    /// Binds the socket. The caller must hold the server lock, which makes an existing socket a
+    /// leftover of a server that did not shut down cleanly.
+    fn bind(path: &Path) -> anyhow::Result<Self> {
+        match fs::symlink_metadata(path) {
+            Ok(meta) => {
+                anyhow::ensure!(
+                    meta.file_type().is_socket(),
+                    "refusing to replace {}: not a socket",
+                    path.display()
+                );
+                fs::remove_file(path)?;
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        let listener = UnixListener::bind(path)
+            .map_err(|error| anyhow::anyhow!("failed to bind {}: {error}", path.display()))?;
+        let this = Self {
+            listener,
+            path: path.to_path_buf(),
+        };
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+        Ok(this)
+    }
+}
+
+impl Drop for OwnerListener {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+impl axum::serve::Listener for OwnerListener {
+    type Io = UnixStream;
+    type Addr = ();
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        let euid = unsafe { libc::geteuid() };
+        loop {
+            match self.listener.accept().await {
+                Ok((stream, _)) => match stream.peer_cred() {
+                    Ok(peer) if peer.uid() == euid => return (stream, ()),
+                    Ok(peer) => {
+                        tracing::warn!(uid = peer.uid(), "rejected connection from another user");
+                    }
+                    Err(error) => tracing::warn!("could not identify connection: {error}"),
+                },
+                Err(error) => {
+                    tracing::warn!("failed to accept connection: {error}");
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+            }
+        }
+    }
+
+    fn local_addr(&self) -> std::io::Result<Self::Addr> {
+        Ok(())
+    }
 }
 
 fn ensure_state_dir(state_dir: &Path) -> anyhow::Result<()> {
@@ -198,7 +236,7 @@ pub fn running_server_pid_at(state_dir: &Path) -> Option<u32> {
 }
 
 pub fn running_server_pid() -> Option<u32> {
-    let dir = server_state_dir().ok()?;
+    let dir = cagent_state_dir().ok()?;
     running_server_pid_at(&dir)
 }
 
@@ -207,13 +245,17 @@ pub fn spawn_via_server(argv: Vec<String>) -> anyhow::Result<u32> {
         anyhow::bail!("server is not running. start it with `cagent server start-server`");
     }
     tracing::debug!("requesting worker spawn");
+    let socket_path = server_socket_path_at(&cagent_state_dir()?);
+    let session_root = Some(session_root()?);
     std::thread::spawn(move || {
-        let req = SpawnRequest { argv };
+        let req = SpawnRequest { argv, session_root };
         let client = reqwest::blocking::Client::builder()
-            .timeout(std::time::Duration::from_secs(3))
+            .unix_socket(socket_path)
+            .no_proxy()
+            .timeout(Duration::from_secs(3))
             .build()?;
         let resp: SpawnResponse = client
-            .post(format!("http://{}/spawn", server_addr()))
+            .post("http://localhost/spawn")
             .json(&req)
             .send()?
             .json()?;
@@ -241,6 +283,23 @@ async fn spawn_handler(
     State(state): State<AppState>,
     Json(req): Json<SpawnRequest>,
 ) -> (StatusCode, Json<SpawnResponse>) {
+    if let Some(requested) = &req.session_root
+        && *requested != *state.session_root
+    {
+        return (
+            StatusCode::CONFLICT,
+            Json(SpawnResponse {
+                ok: false,
+                pid: None,
+                error: Some(format!(
+                    "session root mismatch: the server uses {} but the client uses {}; \
+                     set the same CAGENT_SESSION_DIR for both",
+                    state.session_root.display(),
+                    requested.display()
+                )),
+            }),
+        );
+    }
     let spawn_cwd = match crate::cli::validate_spawn_argv(&req.argv) {
         Ok(cwd) => cwd,
         Err(reason) => {
@@ -308,68 +367,92 @@ async fn spawn_handler(
     }
 }
 
-pub async fn run_server() -> anyhow::Result<()> {
-    let state_dir = server_state_dir()?;
-    let mut pid_guard = ServerPidGuard::acquire_at(&state_dir)?;
-
-    let pid_path = server_pid_path_at(&state_dir);
-    let exe_path = env::current_exe()?;
-    let app = Router::new()
+fn router(state: AppState) -> Router {
+    Router::new()
         .route("/health", get(health))
         .route("/spawn", post(spawn_handler))
-        .with_state(AppState {
-            exe_path: Arc::new(exe_path),
-        });
+        .with_state(state)
+}
 
-    let listener = TcpListener::bind(server_addr()).await?;
+async fn run_telegram(
+    config: Option<crate::config::TelegramConfig>,
+    agents: AgentDefaults,
+) -> anyhow::Result<()> {
+    match config {
+        Some(config) => {
+            crate::telegram::bot::start(config, agents).await?;
+            anyhow::bail!("stopped unexpectedly")
+        }
+        None => {
+            tracing::info!("telegram bot disabled: no [telegram] table in config.toml");
+            std::future::pending().await
+        }
+    }
+}
+
+pub async fn run_server() -> anyhow::Result<()> {
+    let config = crate::config::load()?;
+    let session_root = session_root()?;
+    let state_dir = cagent_state_dir()?;
+    let mut pid_guard = ServerPidGuard::acquire_at(&state_dir)?;
+
+    let app = router(AppState {
+        exe_path: Arc::new(env::current_exe()?),
+        session_root: Arc::new(session_root.clone()),
+    });
+    let socket_path = server_socket_path_at(&state_dir);
+    let listener = OwnerListener::bind(&socket_path)?;
+    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     pid_guard.write_current_pid()?;
 
     tracing::info!("server started pid={}", std::process::id());
-    tracing::info!("pid file: {}", pid_path.display());
-    tracing::info!("listen: http://{}", server_addr());
+    tracing::info!("pid file: {}", server_pid_path_at(&state_dir).display());
+    tracing::info!("listen: unix:{}", socket_path.display());
+    tracing::info!("session root: {}", session_root.display());
 
-    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    let mut telegram_task = tokio::spawn(async { crate::telegram::bot::start().await });
-    let mut api_task = tokio::spawn(async move { axum::serve(listener, app).await });
-
-    tokio::select! {
+    let result = tokio::select! {
         _ = tokio::signal::ctrl_c() => {
             tracing::info!("received SIGINT; shutting down server");
-            telegram_task.abort();
-            api_task.abort();
+            Ok(())
         }
         _ = sigterm.recv() => {
             tracing::info!("received SIGTERM; shutting down server");
-            telegram_task.abort();
-            api_task.abort();
+            Ok(())
         }
-        res = &mut api_task => {
-            telegram_task.abort();
-            match res {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) => anyhow::bail!("api server failed: {e}"),
-                Err(e) => anyhow::bail!("api task join error: {e}"),
-            }
+        result = async { axum::serve(listener, app).await } => {
+            result.map_err(|e| anyhow::anyhow!("api server failed: {e}"))
         }
-        res = &mut telegram_task => {
-            api_task.abort();
-            match res {
-                Ok(Ok(())) => anyhow::bail!("telegram bot stopped unexpectedly"),
-                Ok(Err(e)) => anyhow::bail!("telegram bot failed: {e}"),
-                Err(e) => anyhow::bail!("telegram task join error: {e}"),
-            }
+        result = run_telegram(config.telegram, config.agents.clone()) => {
+            result.map_err(|e| anyhow::anyhow!("telegram bot failed: {e}"))
         }
-    }
+        result = crate::cron::scheduler::run(config.agents) => {
+            result.map_err(|e| anyhow::anyhow!("cron scheduler failed: {e}"))
+        }
+    };
 
     drop(pid_guard);
-    Ok(())
+    result
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::test_support::write_executable;
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
+
+    fn state(exe_path: impl Into<PathBuf>) -> AppState {
+        AppState {
+            exe_path: Arc::new(exe_path.into()),
+            session_root: Arc::new(PathBuf::from("/sessions")),
+        }
+    }
+
+    fn request(argv: Vec<String>) -> Json<SpawnRequest> {
+        Json(SpawnRequest {
+            argv,
+            session_root: None,
+        })
+    }
 
     #[tokio::test]
     async fn health_returns_ok() {
@@ -378,9 +461,7 @@ mod tests {
 
     #[tokio::test]
     async fn spawn_handler_rejects_empty_and_non_run_session_argv() {
-        let state = AppState {
-            exe_path: Arc::new(PathBuf::from("/bin/true")),
-        };
+        let state = state("/bin/true");
         let invalid_cases = vec![
             vec![],
             vec!["-c".to_string(), "true".to_string()],
@@ -402,8 +483,7 @@ mod tests {
         ];
 
         for argv in invalid_cases {
-            let (status, Json(resp)) =
-                spawn_handler(State(state.clone()), Json(SpawnRequest { argv })).await;
+            let (status, Json(resp)) = spawn_handler(State(state.clone()), request(argv)).await;
             assert_eq!(status, StatusCode::BAD_REQUEST);
             assert!(!resp.ok);
             assert!(resp.pid.is_none());
@@ -413,27 +493,23 @@ mod tests {
     #[tokio::test]
     async fn spawn_handler_spawns_and_reaps_short_lived_worker() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let state = AppState {
-            exe_path: Arc::new(PathBuf::from("/bin/sh")),
-        };
+        let state = state("/bin/sh");
         // `/bin/sh session ...` fails immediately when `session` does not exist and exits,
         // exercising both valid `session run-session` argv acceptance and async child reaping.
         let (status, Json(resp)) = spawn_handler(
             State(state),
-            Json(SpawnRequest {
-                argv: vec![
-                    "session".to_string(),
-                    "run-session".to_string(),
-                    "--agent".to_string(),
-                    "codex".to_string(),
-                    "--session-id".to_string(),
-                    "abcd1234".to_string(),
-                    "--agent-command".to_string(),
-                    "codex".to_string(),
-                    "--cwd".to_string(),
-                    tmp.path().to_string_lossy().into_owned(),
-                ],
-            }),
+            request(vec![
+                "session".to_string(),
+                "run-session".to_string(),
+                "--agent".to_string(),
+                "codex".to_string(),
+                "--session-id".to_string(),
+                "abcd1234".to_string(),
+                "--agent-command".to_string(),
+                "codex".to_string(),
+                "--cwd".to_string(),
+                tmp.path().to_string_lossy().into_owned(),
+            ]),
         )
         .await;
         assert_eq!(status, StatusCode::OK);
@@ -461,26 +537,22 @@ mod tests {
         let script = tmp.path().join("fake-cagent.sh");
         write_executable(&script, "#!/bin/sh\npwd > ./spawned-cwd.txt\n");
 
-        let state = AppState {
-            exe_path: Arc::new(script),
-        };
+        let state = state(script);
         for (sid, dir) in [("sess-a", &dir_a), ("sess-b", &dir_b)] {
             let (status, Json(resp)) = spawn_handler(
                 State(state.clone()),
-                Json(SpawnRequest {
-                    argv: vec![
-                        "session".to_string(),
-                        "run-session".to_string(),
-                        "--agent".to_string(),
-                        "codex".to_string(),
-                        "--session-id".to_string(),
-                        sid.to_string(),
-                        "--agent-command".to_string(),
-                        "codex".to_string(),
-                        "--cwd".to_string(),
-                        dir.to_string_lossy().into_owned(),
-                    ],
-                }),
+                request(vec![
+                    "session".to_string(),
+                    "run-session".to_string(),
+                    "--agent".to_string(),
+                    "codex".to_string(),
+                    "--session-id".to_string(),
+                    sid.to_string(),
+                    "--agent-command".to_string(),
+                    "codex".to_string(),
+                    "--cwd".to_string(),
+                    dir.to_string_lossy().into_owned(),
+                ]),
             )
             .await;
             assert_eq!(status, StatusCode::OK);
@@ -500,14 +572,37 @@ mod tests {
         }
     }
 
-    #[test]
-    fn state_dir_resolution_does_not_fall_back_to_tmp() {
-        let err = resolve_base_state_dir(None, None, None).expect_err("must reject missing dirs");
-        assert!(err.to_string().contains("XDG_STATE_HOME"));
+    #[tokio::test]
+    async fn spawn_handler_rejects_a_different_session_root() {
+        let (status, Json(resp)) = spawn_handler(
+            State(state("/bin/true")),
+            Json(SpawnRequest {
+                argv: vec!["session".to_string(), "run-session".to_string()],
+                session_root: Some(PathBuf::from("/elsewhere")),
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(resp.error.unwrap().contains("CAGENT_SESSION_DIR"));
+    }
 
-        let err_rel = resolve_base_state_dir(Some(OsStr::new("rel/state")), None, None)
-            .expect_err("must reject relative XDG_STATE_HOME");
-        assert!(err_rel.to_string().contains("absolute path"));
+    #[tokio::test]
+    async fn listener_replaces_only_stale_sockets_and_is_private() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = server_socket_path_at(tmp.path());
+
+        fs::write(&path, "data").unwrap();
+        assert!(OwnerListener::bind(&path).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"data");
+        fs::remove_file(&path).unwrap();
+
+        // A std listener leaves its socket file behind, like a killed server does.
+        drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
+        assert!(path.exists());
+        let listener = OwnerListener::bind(&path).expect("replace stale socket");
+        assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
+        drop(listener);
+        assert!(!path.exists());
     }
 
     #[test]

@@ -3,16 +3,17 @@ use std::fs;
 use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::io::AsRawFd;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::mpsc as std_mpsc;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use tokio::io::AsyncBufReadExt;
-use tokio::task::AbortHandle;
 
+use super::output::{OutputTail, TailStart};
 use super::store;
 
 const WRITE_POLL_TIMEOUT_MS: libc::c_int = 5_000;
+const WORKER_READY_TIMEOUT: Duration = Duration::from_secs(12);
 
 #[derive(Debug, Serialize, Deserialize)]
 struct PromptFrame {
@@ -35,16 +36,6 @@ impl fmt::Display for SendPromptError {
 }
 
 impl std::error::Error for SendPromptError {}
-
-pub struct FifoBroadcastHandle {
-    abort: AbortHandle,
-}
-
-impl Drop for FifoBroadcastHandle {
-    fn drop(&mut self) {
-        self.abort.abort();
-    }
-}
 
 pub fn encode_prompt_frame(prompt: &str) -> anyhow::Result<Vec<u8>> {
     let mut encoded = serde_json::to_vec(&PromptFrame {
@@ -166,14 +157,38 @@ pub fn send_prompt(session_id: &str, prompt: &str) -> Result<(), SendPromptError
     send_prompt_at(&root, session_id, prompt)
 }
 
-pub async fn attach_session_at(root: &Path, session_id: &str) -> anyhow::Result<()> {
-    let dir = store::session_dir_at(root, session_id);
-    if !dir.exists() {
-        anyhow::bail!("session directory not found: {}", dir.display());
-    }
+/// Whether a worker currently reads prompts. Opening the write end sends nothing.
+fn has_reader(fifo_path: &Path) -> bool {
+    fs::OpenOptions::new()
+        .write(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(fifo_path)
+        .is_ok()
+}
 
+/// Waits until the session worker accepts prompts. Returns false when it does not in time.
+pub fn wait_until_ready_at(root: &Path, session_id: &str, timeout: Duration) -> bool {
     let fifo_path = store::message_send_fifo_path_at(root, session_id);
-    let recv_fifo_path = store::message_receive_fifo_path_at(root, session_id);
+    let deadline = Instant::now() + timeout;
+    loop {
+        if has_reader(&fifo_path) {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+pub fn wait_until_ready(session_id: &str) -> bool {
+    store::session_root()
+        .is_ok_and(|root| wait_until_ready_at(&root, session_id, WORKER_READY_TIMEOUT))
+}
+
+pub async fn attach_session(session_id: &str, start: TailStart) -> anyhow::Result<()> {
+    let mut tail = OutputTail::open(session_id, start)?;
+    let fifo_path = store::message_send_fifo_path(session_id)?;
 
     std::thread::spawn(move || {
         let stdin = std::io::stdin();
@@ -197,23 +212,10 @@ pub async fn attach_session_at(root: &Path, session_id: &str) -> anyhow::Result<
         }
     });
 
-    // Open `message_receive.fifo` read-only so worker exit delivers EOF instead of hanging.
-    let stream = tokio::fs::OpenOptions::new()
-        .read(true)
-        .open(&recv_fifo_path)
-        .await?;
-    let reader = tokio::io::BufReader::new(stream);
-    let mut lines = reader.lines();
-
-    while let Some(line) = lines.next_line().await? {
+    while let Some(line) = tail.next_line().await? {
         println!("{line}");
     }
-
     Ok(())
-}
-
-pub async fn attach_session(session_id: &str) -> anyhow::Result<()> {
-    attach_session_at(&store::session_root()?, session_id).await
 }
 
 fn open_blocking_prompt_fifo_reader(fifo_path: &Path) -> std::io::Result<BufReader<fs::File>> {
@@ -291,7 +293,7 @@ pub fn start_pty_fifo_reader(fifo_path: &Path, input_tx: std_mpsc::Sender<Vec<u8
                     if input_tx.send(encode_bracketed_paste(&prompt)).is_err() {
                         break;
                     }
-                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    std::thread::sleep(Duration::from_millis(50));
                     if input_tx.send(vec![b'\r']).is_err() {
                         break;
                     }
@@ -303,69 +305,9 @@ pub fn start_pty_fifo_reader(fifo_path: &Path, input_tx: std_mpsc::Sender<Vec<u8
     });
 }
 
-pub fn start_fifo_broadcast(
-    fifo_path: PathBuf,
-    mut session_rx: tokio::sync::mpsc::UnboundedReceiver<String>,
-) -> FifoBroadcastHandle {
-    let task = tokio::spawn(async move {
-        if !fifo_path.exists()
-            && let Err(e) = store::nix_mkfifo(&fifo_path)
-        {
-            tracing::error!("failed to create message receive fifo: {e}");
-            return;
-        }
-
-        // Open `O_RDWR | O_NONBLOCK` so:
-        // 1. Opening succeeds immediately even before a subscriber connects.
-        // 2. Writes never block the session worker if no subscriber drains the pipe buffer.
-        // 3. When this task finishes or is aborted on worker shutdown, the sole writer fd
-        //    closes and read-only subscribers immediately observe EOF.
-        let mut fifo = match fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .custom_flags(libc::O_NONBLOCK)
-            .open(&fifo_path)
-        {
-            Ok(f) => f,
-            Err(e) => {
-                tracing::error!("failed to open message receive fifo: {e}");
-                return;
-            }
-        };
-
-        while let Some(msg) = session_rx.recv().await {
-            let mut line = msg;
-            line.push('\n');
-            match fifo.write(line.as_bytes()) {
-                Ok(n) if n == line.len() => {}
-                Ok(n) => {
-                    tracing::warn!(
-                        written = n,
-                        total = line.len(),
-                        "partial write to message_receive.fifo (pipe buffer nearly full)"
-                    );
-                }
-                Err(e) if e.kind() == ErrorKind::WouldBlock => {
-                    tracing::warn!(
-                        "message_receive.fifo buffer is full (no active reader); dropping output event"
-                    );
-                }
-                Err(e) => {
-                    tracing::warn!("failed to write message receive fifo: {e}");
-                }
-            }
-        }
-    });
-
-    FifoBroadcastHandle {
-        abort: task.abort_handle(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
 
     #[test]
     fn send_prompt_without_reader_fails_immediately_with_target_not_running() {
@@ -378,6 +320,15 @@ mod tests {
             matches!(err, SendPromptError::TargetNotRunning(_)),
             "expected TargetNotRunning, got {err:?}"
         );
+        assert!(!wait_until_ready_at(&root, "no-reader", Duration::ZERO));
+
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        start_prompt_fifo_reader(&store::message_send_fifo_path_at(&root, "no-reader"), tx);
+        assert!(wait_until_ready_at(
+            &root,
+            "no-reader",
+            Duration::from_secs(5)
+        ));
     }
 
     #[tokio::test]
@@ -447,43 +398,5 @@ mod tests {
         let enter = rx.recv_timeout(Duration::from_secs(2)).expect("enter key");
         assert_eq!(pasted, b"\x1b[200~first\nsecondspoof\x1b[201~");
         assert_eq!(enter, b"\r");
-    }
-
-    #[tokio::test]
-    async fn broadcast_never_blocks_without_reader_and_delivers_eof_on_drop() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let root = tmp.path().join("sessions");
-        store::create_session_dir_at(&root, "bcast").expect("create session dir");
-        let recv_fifo = store::message_receive_fifo_path_at(&root, "bcast");
-
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        let handle = start_fifo_broadcast(recv_fifo.clone(), rx);
-
-        // Wait briefly for broadcast task to open the FIFO.
-        tokio::time::sleep(Duration::from_millis(30)).await;
-
-        // Send > 256 KiB with zero readers; broadcast task must not stall.
-        let chunk = "a".repeat(4096);
-        for _ in 0..80 {
-            tx.send(chunk.clone()).unwrap();
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-
-        // Now connect a read-only subscriber, drain buffered lines, and drop the handle to verify EOF.
-        let file = tokio::fs::OpenOptions::new()
-            .read(true)
-            .open(&recv_fifo)
-            .await
-            .expect("open read-only");
-        let mut lines = tokio::io::BufReader::new(file).lines();
-
-        drop(tx);
-        drop(handle);
-
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while let Some(_line) = lines.next_line().await.expect("read line") {}
-        })
-        .await
-        .expect("subscriber must observe EOF when broadcast handle drops");
     }
 }

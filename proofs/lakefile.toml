@@ -1,0 +1,5 @@
+name = "cagent-proofs"
+defaultTargets = ["Cagent"]
+
+[[lean_lib]]
+name = "Cagent"

@@ -21,25 +21,38 @@ pub struct SessionMeta {
     pub start_ticks: Option<u64>,
 }
 
-pub fn resolve_session_root_from(env_value: Option<&OsStr>) -> anyhow::Result<PathBuf> {
-    match env_value.filter(|dir| !dir.is_empty()) {
-        Some(dir) => {
-            let path = PathBuf::from(dir);
-            anyhow::ensure!(
-                path.is_absolute(),
-                "CAGENT_SESSION_DIR must be an absolute path: {}",
-                path.display()
-            );
-            Ok(path)
-        }
-        None => Ok(PathBuf::from("/tmp/cagent/session")),
+/// `CAGENT_SESSION_DIR` wins, then `$XDG_RUNTIME_DIR/cagent/session`, then `session` in the
+/// state directory. Relative `XDG_RUNTIME_DIR` values are ignored, as the XDG base directory
+/// specification requires.
+pub fn resolve_session_root_from(
+    session_dir: Option<&OsStr>,
+    runtime_dir: Option<&OsStr>,
+    state_dir: impl FnOnce() -> anyhow::Result<PathBuf>,
+) -> anyhow::Result<PathBuf> {
+    if let Some(dir) = session_dir.filter(|dir| !dir.is_empty()) {
+        let path = PathBuf::from(dir);
+        anyhow::ensure!(
+            path.is_absolute(),
+            "CAGENT_SESSION_DIR must be an absolute path: {}",
+            path.display()
+        );
+        return Ok(path);
     }
+    if let Some(dir) = runtime_dir.map(PathBuf::from).filter(|d| d.is_absolute()) {
+        return Ok(dir.join("cagent/session"));
+    }
+    Ok(state_dir()?.join("session"))
 }
 
 pub fn session_root() -> anyhow::Result<PathBuf> {
-    resolve_session_root_from(std::env::var_os("CAGENT_SESSION_DIR").as_deref())
+    resolve_session_root_from(
+        std::env::var_os("CAGENT_SESSION_DIR").as_deref(),
+        std::env::var_os("XDG_RUNTIME_DIR").as_deref(),
+        crate::state_dir::cagent_state_dir,
+    )
 }
 
+/// Modeled in `proofs/Cagent/SessionId.lean`.
 pub fn validate_session_id(id: &str) -> anyhow::Result<()> {
     anyhow::ensure!(
         !id.trim().is_empty()
@@ -89,16 +102,6 @@ pub fn ensure_secure_dir(path: &Path) -> anyhow::Result<()> {
         "directory must be an absolute path: {}",
         path.display()
     );
-    if path == Path::new("/tmp/cagent/session") {
-        let parent = Path::new("/tmp/cagent");
-        if fs::symlink_metadata(parent).is_err() {
-            fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(parent)?;
-        }
-        verify_secure_dir(parent)?;
-    }
     if fs::symlink_metadata(path).is_err() {
         fs::DirBuilder::new()
             .recursive(true)
@@ -124,15 +127,11 @@ pub fn message_send_fifo_path(session_id: &str) -> anyhow::Result<PathBuf> {
     Ok(message_send_fifo_path_at(&session_root()?, session_id))
 }
 
-pub fn message_receive_fifo_path_at(root: &Path, session_id: &str) -> PathBuf {
-    session_dir_at(root, session_id).join("message_receive.fifo")
+pub fn output_log_path_at(root: &Path, session_id: &str) -> PathBuf {
+    session_dir_at(root, session_id).join("output.jsonl")
 }
 
-pub fn message_receive_fifo_path(session_id: &str) -> anyhow::Result<PathBuf> {
-    Ok(message_receive_fifo_path_at(&session_root()?, session_id))
-}
-
-pub(crate) fn nix_mkfifo(path: &Path) -> anyhow::Result<()> {
+fn nix_mkfifo(path: &Path) -> anyhow::Result<()> {
     let c_path = std::ffi::CString::new(
         path.to_str()
             .ok_or_else(|| anyhow::anyhow!("invalid path"))?,
@@ -144,6 +143,31 @@ pub(crate) fn nix_mkfifo(path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn verify_private_file(
+    path: &Path,
+    kind: &str,
+    is_kind: impl Fn(&fs::FileType) -> bool,
+) -> anyhow::Result<()> {
+    let meta = fs::symlink_metadata(path)?;
+    let euid = unsafe { libc::geteuid() };
+    anyhow::ensure!(
+        is_kind(&meta.file_type()),
+        "{} is not a {kind}",
+        path.display()
+    );
+    anyhow::ensure!(
+        meta.uid() == euid,
+        "{} is not owned by current user",
+        path.display()
+    );
+    anyhow::ensure!(
+        (meta.mode() & 0o077) == 0,
+        "{} must not be accessible by group or others",
+        path.display()
+    );
+    Ok(())
+}
+
 pub fn create_session_dir_at(root: &Path, session_id: &str) -> anyhow::Result<PathBuf> {
     validate_session_id(session_id)?;
     ensure_secure_dir(root)?;
@@ -151,25 +175,16 @@ pub fn create_session_dir_at(root: &Path, session_id: &str) -> anyhow::Result<Pa
     let dir = session_dir_at(root, session_id);
     ensure_secure_dir(&dir)?;
 
-    let euid = unsafe { libc::geteuid() };
-    for name in ["message_send.fifo", "message_receive.fifo"] {
-        let path = dir.join(name);
-        match fs::symlink_metadata(&path) {
-            Ok(meta) => {
-                anyhow::ensure!(
-                    !meta.file_type().is_symlink() && meta.file_type().is_fifo(),
-                    "{name} is not a FIFO"
-                );
-                anyhow::ensure!(meta.uid() == euid, "{name} is not owned by current user");
-                anyhow::ensure!(
-                    (meta.mode() & 0o077) == 0,
-                    "{name} must not be accessible by group or others"
-                );
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => nix_mkfifo(&path)?,
-            Err(error) => return Err(error.into()),
-        }
+    let fifo = message_send_fifo_path_at(root, session_id);
+    if fs::symlink_metadata(&fifo).is_err() {
+        nix_mkfifo(&fifo)?;
     }
+    verify_private_file(&fifo, "FIFO", |kind| kind.is_fifo())?;
+
+    // Subscribers can open the log as soon as the session exists.
+    let log = output_log_path_at(root, session_id);
+    super::output::open_log_for_append(&log)?;
+    verify_private_file(&log, "regular file", |kind| kind.is_file())?;
     Ok(dir)
 }
 
@@ -204,10 +219,6 @@ pub fn write_meta_at(root: &Path, session_id: &str, cwd: &Path) -> anyhow::Resul
         start_ticks: process_start_ticks(pid),
     };
     crate::state_file::write_json(&dir.join("meta.json"), &meta)
-}
-
-pub fn write_meta(session_id: &str, cwd: &Path) -> anyhow::Result<()> {
-    write_meta_at(&session_root()?, session_id, cwd)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -296,6 +307,7 @@ pub struct PrunedSession {
     pub action: PruneAction,
 }
 
+/// Lists live sessions without modifying the session root.
 pub fn list_sessions_at(root: &Path) -> anyhow::Result<Vec<SessionInfo>> {
     let mut sessions = Vec::new();
     if !root.exists() {
@@ -321,7 +333,6 @@ pub fn list_sessions_at(root: &Path) -> anyhow::Result<Vec<SessionInfo>> {
         let alive =
             checked_pid(meta.pid).is_some() && matches_process_identity(meta.pid, meta.start_ticks);
         if !alive {
-            cleanup_session_dir_at(root, &sid);
             continue;
         }
 
@@ -340,7 +351,15 @@ pub fn list_sessions() -> anyhow::Result<Vec<SessionInfo>> {
     list_sessions_at(&session_root()?)
 }
 
-pub fn prune_sessions_at(root: &Path) -> anyhow::Result<Vec<PrunedSession>> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PruneScope {
+    /// Kill live sessions and remove every session directory.
+    All,
+    /// Remove only the directories whose recorded process is no longer running.
+    Stale,
+}
+
+pub fn prune_sessions_at(root: &Path, scope: PruneScope) -> anyhow::Result<Vec<PrunedSession>> {
     let mut pruned = Vec::new();
     if !root.exists() {
         return Ok(pruned);
@@ -352,6 +371,12 @@ pub fn prune_sessions_at(root: &Path) -> anyhow::Result<Vec<PrunedSession>> {
             continue;
         }
         let sid = entry.file_name().to_string_lossy().into_owned();
+        if scope == PruneScope::Stale
+            && !inspect_session_at(root, &sid)?
+                .is_some_and(|session| session.status == SessionStatus::Stale)
+        {
+            continue;
+        }
         let meta_path = entry.path().join("meta.json");
         let content = match fs::read_to_string(&meta_path) {
             Ok(c) => c,
@@ -411,8 +436,8 @@ pub fn prune_sessions_at(root: &Path) -> anyhow::Result<Vec<PrunedSession>> {
     Ok(pruned)
 }
 
-pub fn prune_sessions() -> anyhow::Result<Vec<PrunedSession>> {
-    prune_sessions_at(&session_root()?)
+pub fn prune_sessions(scope: PruneScope) -> anyhow::Result<Vec<PrunedSession>> {
+    prune_sessions_at(&session_root()?, scope)
 }
 
 pub fn session_exists_at(root: &Path, session_id: &str) -> bool {
@@ -491,13 +516,25 @@ mod tests {
     use std::process::{Command, Stdio};
 
     #[test]
-    fn rejects_relative_session_root_env() {
-        let err = resolve_session_root_from(Some(OsStr::new("relative/sessions")))
-            .expect_err("relative path must fail");
-        assert!(err.to_string().contains("must be an absolute path"));
+    fn session_root_prefers_override_then_runtime_dir_then_state_dir() {
+        let resolve = |session: Option<&str>, runtime: Option<&str>| {
+            resolve_session_root_from(session.map(OsStr::new), runtime.map(OsStr::new), || {
+                Ok(PathBuf::from("/state/cagent"))
+            })
+        };
+        let root = |session, runtime| resolve(session, runtime).expect("session root");
 
-        let default_root = resolve_session_root_from(None).expect("default");
-        assert_eq!(default_root, PathBuf::from("/tmp/cagent/session"));
+        assert_eq!(root(Some("/own"), Some("/run/u")), Path::new("/own"));
+        assert_eq!(
+            root(None, Some("/run/u")),
+            Path::new("/run/u/cagent/session")
+        );
+        for runtime in [None, Some(""), Some("relative")] {
+            assert_eq!(root(Some(""), runtime), Path::new("/state/cagent/session"));
+        }
+
+        let err = resolve(Some("relative/sessions"), None).expect_err("relative path must fail");
+        assert!(err.to_string().contains("must be an absolute path"));
     }
 
     #[test]
@@ -519,18 +556,17 @@ mod tests {
     }
 
     #[test]
-    fn create_and_cleanup_session_dir_with_fifo_isolated() {
+    fn create_and_cleanup_session_dir_isolated() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let root = tmp.path().join("sessions");
         let dir = create_session_dir_at(&root, "test-session").expect("create session dir");
         let send_fifo = dir.join("message_send.fifo");
-        let receive_fifo = dir.join("message_receive.fifo");
+        let output_log = dir.join("output.jsonl");
 
         assert!(dir.exists());
         assert!(send_fifo.exists());
-        assert!(receive_fifo.exists());
         assert!(fs::metadata(&send_fifo).unwrap().file_type().is_fifo());
-        assert!(fs::metadata(&receive_fifo).unwrap().file_type().is_fifo());
+        assert!(fs::metadata(&output_log).unwrap().file_type().is_file());
 
         cleanup_session_dir_at(&root, "test-session");
         assert!(!dir.exists());
@@ -574,11 +610,18 @@ mod tests {
         )
         .unwrap();
 
-        let pruned = prune_sessions_at(&root).unwrap();
+        let starting_dir = create_session_dir_at(&root, "starting").unwrap();
+        assert!(list_sessions_at(&root).unwrap().is_empty());
+        assert!(dead_dir.exists(), "listing must not remove directories");
+
+        let pruned = prune_sessions_at(&root, PruneScope::Stale).unwrap();
         assert_eq!(pruned.len(), 1);
         assert_eq!(pruned[0].session_id, "dead");
         assert_eq!(pruned[0].action, PruneAction::RemovedStale);
         assert!(!dead_dir.exists());
+        assert!(starting_dir.exists(), "only stale sessions are removed");
+        assert_eq!(prune_sessions_at(&root, PruneScope::All).unwrap().len(), 1);
+        assert!(!starting_dir.exists());
 
         // 2. Live child process group with mismatched start_ticks -> NOT killed!
         #[cfg(target_os = "linux")]

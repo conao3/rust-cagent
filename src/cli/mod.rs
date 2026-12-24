@@ -2,14 +2,15 @@ mod error;
 mod grammar;
 mod output;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use serde::Serialize;
 use serde_json::Value;
 
 use crate::session::{
-    self, SessionAgent, SpawnSessionOptions, fifo as session_fifo, store as session_store,
+    self, SessionAgent, SpawnSessionOptions, fifo as session_fifo, output::TailStart,
+    store as session_store,
 };
 use error::{Error, Result, other, parameter, target};
 use output::{OutputFormat, Response};
@@ -33,20 +34,21 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Run the supervisor that spawns session workers and answers Telegram
+    /// Run the supervisor that spawns session workers, runs cron jobs, and answers Telegram
     #[command(subcommand)]
     Server(ServerCommand),
     /// Create, list, attach to, prompt, and kill Claude/Codex sessions
     #[command(subcommand)]
     Session(SessionCommand),
-    /// Store, list, and delete cron job definitions
+    /// Store, list, and delete the cron jobs that the server runs
     #[command(subcommand, name = "cron-job")]
     CronJob(CronJobCommand),
 }
 
 #[derive(Subcommand)]
 enum ServerCommand {
-    /// Run the server in the foreground (REST endpoint and Telegram bot) until interrupted
+    /// Run the server in the foreground (Unix socket API, cron scheduler, and Telegram bot if
+    /// configured) until interrupted
     #[command(name = "start-server")]
     Start,
 }
@@ -59,21 +61,21 @@ enum SessionCommand {
     /// Run a session worker in the foreground (the server spawns this; it rarely needs to be run by hand)
     #[command(name = "run-session")]
     Run(RunSessionArgs),
-    /// List the live sessions, removing the directories of dead ones
+    /// List the live sessions without changing any session
     #[command(name = "list-sessions")]
     List,
     /// Report local session state without starting, stopping, or cleaning up a session
     #[command(name = "inspect-session")]
     Inspect(SessionIdArgs),
-    /// Kill every session and remove all session directories
+    /// Kill every session and remove all session directories, or only remove those of dead ones
     #[command(name = "prune-sessions")]
-    Prune,
+    Prune(PruneSessionsArgs),
     /// Kill one session
     #[command(name = "kill-session")]
     Kill(SessionIdArgs),
     /// Stream the session's messages as JSON lines and forward standard input to the session
     #[command(name = "attach-session")]
-    Attach(SessionIdArgs),
+    Attach(AttachSessionArgs),
     /// Send one prompt to the session
     #[command(name = "send-prompt")]
     SendPrompt(SendPromptArgs),
@@ -111,6 +113,15 @@ impl Agent {
         match self {
             Agent::Claude => SessionAgent::Claude,
             Agent::Codex => SessionAgent::Codex,
+        }
+    }
+}
+
+impl From<SessionAgent> for Agent {
+    fn from(agent: SessionAgent) -> Self {
+        match agent {
+            SessionAgent::Claude => Agent::Claude,
+            SessionAgent::Codex => Agent::Codex,
         }
     }
 }
@@ -171,18 +182,22 @@ impl AgentArgs {
     }
 
     fn resolve_cwd(&self) -> Result<PathBuf> {
-        let dir = match &self.cwd {
-            Some(dir) => dir.clone(),
-            None => std::env::current_dir().map_err(|e| other(e.to_string()))?,
-        };
-        if !dir.is_dir() {
-            return Err(parameter(format!(
-                "--cwd is not an existing directory: {}",
-                dir.display()
-            )));
-        }
-        Ok(dir)
+        resolve_cwd(self.cwd.as_deref())
     }
+}
+
+fn resolve_cwd(cwd: Option<&Path>) -> Result<PathBuf> {
+    let dir = match cwd {
+        Some(dir) => dir.to_path_buf(),
+        None => std::env::current_dir().map_err(|e| other(e.to_string()))?,
+    };
+    if !dir.is_dir() {
+        return Err(parameter(format!(
+            "--cwd is not an existing directory: {}",
+            dir.display()
+        )));
+    }
+    Ok(dir)
 }
 
 #[derive(Args)]
@@ -214,6 +229,23 @@ struct SessionIdArgs {
 }
 
 #[derive(Args)]
+struct PruneSessionsArgs {
+    /// Keep live sessions and remove only the directories of sessions whose process has exited
+    #[arg(long)]
+    stale_only: bool,
+}
+
+#[derive(Args)]
+struct AttachSessionArgs {
+    /// Session ID
+    #[arg(long, allow_hyphen_values = true)]
+    session_id: String,
+    /// Skip the output recorded before attaching
+    #[arg(long)]
+    from_end: bool,
+}
+
+#[derive(Args)]
 struct SendPromptArgs {
     /// Session ID
     #[arg(long, allow_hyphen_values = true)]
@@ -225,12 +257,22 @@ struct SendPromptArgs {
 
 #[derive(Args)]
 struct CreateCronJobArgs {
-    /// Cron expression of the schedule
+    /// Schedule as `minute hour day-of-month month day-of-week` in the server's local time
     #[arg(long)]
     cron_expression: String,
     /// Prompt to send on schedule
     #[arg(long, allow_hyphen_values = true)]
     prompt: String,
+    /// Agent that runs the session (defaults to `agent` in config.toml)
+    #[arg(long, value_enum)]
+    agent: Option<Agent>,
+    /// Session that receives the prompt, started when it is not running (defaults to
+    /// `cron-<job ID>`)
+    #[arg(long, allow_hyphen_values = true)]
+    session_id: Option<String>,
+    /// Working directory of a session that the job starts (defaults to current directory)
+    #[arg(long)]
+    cwd: Option<PathBuf>,
 }
 
 #[derive(Args)]
@@ -281,6 +323,23 @@ struct CronJob {
     job_id: String,
     cron_expression: String,
     prompt: String,
+    /// `None` follows `agent` in config.toml.
+    agent: Option<Agent>,
+    session_id: String,
+    cwd: Option<String>,
+}
+
+impl From<crate::cron::storage::CronJob> for CronJob {
+    fn from(job: crate::cron::storage::CronJob) -> Self {
+        Self {
+            session_id: job.target_session_id(),
+            job_id: job.id,
+            cron_expression: job.cron,
+            prompt: job.prompt,
+            agent: job.agent.map(Agent::from),
+            cwd: job.cwd,
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -473,12 +532,19 @@ async fn run() -> Result<()> {
                     sessions: session_store::list_sessions().map_err(failed)?,
                 })?,
             ),
-            SessionCommand::Prune => (
-                "prune-sessions",
-                to_value(&SessionsOutput {
-                    sessions: session_store::prune_sessions().map_err(failed)?,
-                })?,
-            ),
+            SessionCommand::Prune(args) => {
+                let scope = if args.stale_only {
+                    session_store::PruneScope::Stale
+                } else {
+                    session_store::PruneScope::All
+                };
+                (
+                    "prune-sessions",
+                    to_value(&SessionsOutput {
+                        sessions: session_store::prune_sessions(scope).map_err(failed)?,
+                    })?,
+                )
+            }
             SessionCommand::Inspect(args) => {
                 validate_session_id(&args.session_id)?;
                 let inspection = session_store::inspect_session(&args.session_id)
@@ -506,7 +572,12 @@ async fn run() -> Result<()> {
             }
             SessionCommand::Attach(args) => {
                 require_session(&args.session_id)?;
-                session_fifo::attach_session(&args.session_id)
+                let start = if args.from_end {
+                    TailStart::End
+                } else {
+                    TailStart::Beginning
+                };
+                session_fifo::attach_session(&args.session_id, start)
                     .await
                     .map_err(failed)?;
                 return Ok(());
@@ -529,16 +600,26 @@ async fn run() -> Result<()> {
         },
         Command::CronJob(command) => match command {
             CronJobCommand::Create(args) => {
-                let job_id = crate::cron::storage::add(&args.cron_expression, &args.prompt)
-                    .map_err(failed)?;
+                crate::cron::expression::CronExpression::parse(&args.cron_expression)
+                    .map_err(|error| parameter(format!("invalid --cron-expression: {error}")))?;
+                if let Some(id) = &args.session_id {
+                    validate_session_id(id)?;
+                }
+                // The server resolves the path later from its own directory.
+                let cwd = std::path::absolute(resolve_cwd(args.cwd.as_deref())?)
+                    .map_err(|error| other(error.to_string()))?;
+                let job = crate::cron::storage::add(crate::cron::storage::NewCronJob {
+                    cron: args.cron_expression,
+                    prompt: args.prompt,
+                    agent: args.agent.map(Agent::to_session_agent),
+                    session_id: args.session_id,
+                    cwd: Some(cwd.to_string_lossy().into_owned()),
+                })
+                .map_err(failed)?;
                 (
                     "create-cron-job",
                     to_value(&CronJobOutput {
-                        cron_job: CronJob {
-                            job_id,
-                            cron_expression: args.cron_expression,
-                            prompt: args.prompt,
-                        },
+                        cron_job: job.into(),
                     })?,
                 )
             }
@@ -546,11 +627,7 @@ async fn run() -> Result<()> {
                 let cron_jobs = crate::cron::storage::list()
                     .map_err(failed)?
                     .into_iter()
-                    .map(|job| CronJob {
-                        job_id: job.id,
-                        cron_expression: job.cron,
-                        prompt: job.prompt,
-                    })
+                    .map(CronJob::from)
                     .collect();
                 ("list-cron-jobs", to_value(&CronJobsOutput { cron_jobs })?)
             }

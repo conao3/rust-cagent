@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::future::Future;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
@@ -9,16 +9,17 @@ use teloxide::RequestError;
 use teloxide::prelude::*;
 use teloxide::types::ChatAction;
 use teloxide::update_listeners::Polling;
-use tokio::io::AsyncBufReadExt;
 use tokio::sync::RwLock;
 use tokio::task::AbortHandle;
 
+use crate::config::{AgentDefaults, TelegramConfig};
 use crate::session::{
-    self, SessionAgent, SpawnSessionOptions, fifo as session_fifo, message as session_message,
-    store::{self as session_store, SessionInspection, SessionStatus},
+    self, SessionDispatchPlan, fifo as session_fifo, message as session_message,
+    output::{OutputTail, TailStart},
+    store as session_store,
 };
 
-use super::config::{self, AgentType};
+use super::access::AccessPolicy;
 use super::format;
 use super::mapping::{ConversationKey, SessionMap};
 
@@ -26,35 +27,19 @@ static NEXT_SUBSCRIBER_GEN: AtomicU64 = AtomicU64::new(1);
 
 type ActiveSubscribers = Arc<RwLock<HashMap<String, (u64, AbortHandle)>>>;
 
-#[derive(Clone)]
-struct ClaudeCommand(Arc<String>);
-
-#[derive(Clone)]
-struct CodexCommand(Arc<String>);
-
-#[derive(Clone)]
-struct WorkingDir(Arc<PathBuf>);
+struct BotContext {
+    agents: AgentDefaults,
+    access: AccessPolicy,
+    working_dir: PathBuf,
+    session_map: SessionMap,
+    active_subscribers: ActiveSubscribers,
+}
 
 struct AbortOnDrop(AbortHandle);
 
 impl Drop for AbortOnDrop {
     fn drop(&mut self) {
         self.0.abort();
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SessionDispatchPlan {
-    ReuseRunning,
-    RespawnStale,
-    LaunchNew,
-}
-
-fn plan_telegram_session(inspection: Option<&SessionInspection>) -> SessionDispatchPlan {
-    match inspection {
-        Some(info) if info.status == SessionStatus::Running => SessionDispatchPlan::ReuseRunning,
-        Some(_) => SessionDispatchPlan::RespawnStale,
-        None => SessionDispatchPlan::LaunchNew,
     }
 }
 
@@ -158,28 +143,21 @@ fn resolve_working_dir(configured: Option<PathBuf>) -> anyhow::Result<PathBuf> {
     }
 }
 
-pub async fn start() -> anyhow::Result<()> {
+pub async fn start(config: TelegramConfig, agents: AgentDefaults) -> anyhow::Result<()> {
     tracing::info!("telegram bot starting");
-    let cfg = config::load()?;
+    let access = AccessPolicy::new(&config);
+    let working_dir = resolve_working_dir(config.working_dir)?;
+    tracing::info!("Telegram session working_dir: {}", working_dir.display());
 
-    let working_dir = WorkingDir(Arc::new(resolve_working_dir(cfg.telegram.working_dir)?));
-    tracing::info!("Telegram session working_dir: {}", working_dir.0.display());
-
-    let agent_type: Arc<AgentType> = Arc::new(cfg.agent);
-    let claude_command = ClaudeCommand(Arc::new(
-        cfg.claude_command.unwrap_or_else(|| "claude".to_string()),
-    ));
-    let claude_config_dir: Arc<Option<String>> = Arc::new(
-        cfg.claude_config_dir
-            .map(|p| p.to_string_lossy().into_owned()),
-    );
-    let codex_command = CodexCommand(Arc::new(
-        cfg.codex_command.unwrap_or_else(|| "codex".to_string()),
-    ));
-
-    let bot = Bot::new(&cfg.telegram.token);
-    let state_dir = crate::server::server_state_dir()?;
-    let session_map = SessionMap::load(state_dir.join("telegram-mapping.json"))?;
+    let bot = Bot::new(&config.token);
+    let state_dir = crate::state_dir::cagent_state_dir()?;
+    let context = Arc::new(BotContext {
+        agents,
+        access,
+        working_dir,
+        session_map: SessionMap::load(state_dir.join("telegram-mapping.json"))?,
+        active_subscribers: Arc::new(RwLock::new(HashMap::new())),
+    });
     anyhow::ensure!(
         !has_webhook(|| async { bot.get_webhook_info().await.map(|info| info.url.is_some()) })
             .await?,
@@ -188,22 +166,12 @@ pub async fn start() -> anyhow::Result<()> {
     let listener = Polling::builder(bot.clone())
         .timeout(Duration::from_secs(10))
         .build();
-    let active_subscribers: ActiveSubscribers = Arc::new(RwLock::new(HashMap::new()));
 
     let handler = Update::filter_message().endpoint(handle_message);
 
     tracing::info!("telegram bot dispatcher starting");
     Dispatcher::builder(bot.clone(), handler)
-        .dependencies(dptree::deps![
-            agent_type,
-            claude_command,
-            claude_config_dir,
-            codex_command,
-            working_dir,
-            session_map,
-            active_subscribers,
-            bot.clone()
-        ])
+        .dependencies(dptree::deps![context])
         .default_handler(|_| async {})
         .error_handler(Arc::new(|_: anyhow::Error| async {
             tracing::warn!("could not handle Telegram message");
@@ -227,32 +195,6 @@ pub async fn start() -> anyhow::Result<()> {
     Ok(())
 }
 
-fn spawn_options<'a>(
-    agent_type: &AgentType,
-    claude_command: &'a str,
-    claude_config_dir: Option<&'a str>,
-    codex_command: &'a str,
-    initial_prompt: Option<&'a str>,
-    cwd: &'a Path,
-) -> SpawnSessionOptions<'a> {
-    match agent_type {
-        AgentType::Claude => SpawnSessionOptions {
-            agent: SessionAgent::Claude,
-            agent_command: claude_command,
-            claude_config_dir,
-            initial_prompt,
-            cwd,
-        },
-        AgentType::Codex => SpawnSessionOptions {
-            agent: SessionAgent::Codex,
-            agent_command: codex_command,
-            claude_config_dir: None,
-            initial_prompt,
-            cwd,
-        },
-    }
-}
-
 async fn remove_and_abort_subscriber(active_subscribers: &ActiveSubscribers, session_id: &str) {
     if let Some((_, handle)) = active_subscribers.write().await.remove(session_id) {
         handle.abort();
@@ -264,50 +206,83 @@ async fn register_subscriber(
     session_id: &str,
     key: &ConversationKey,
     active_subscribers: &ActiveSubscribers,
-    wait_ready: bool,
+    start: TailStart,
 ) {
-    let generation = next_subscriber_generation();
-    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
-    let recv_fifo_path = match session_store::message_receive_fifo_path(session_id) {
-        Ok(path) => path,
+    // Opening the tail here fixes its start position before the caller sends a prompt.
+    let tail = match OutputTail::open(session_id, start) {
+        Ok(tail) => tail,
         Err(error) => {
-            tracing::warn!(%error, "could not resolve Telegram session output path");
+            tracing::warn!(%error, "could not open Telegram session output");
             return;
         }
     };
+    let generation = next_subscriber_generation();
+    // Hold the lock so a subscriber that ends at once cannot clean up before it is registered.
+    let mut subscribers = active_subscribers.write().await;
     let abort_handle = spawn_output_subscriber(
         bot,
         session_id.to_string(),
-        recv_fifo_path,
+        tail,
         key.clone(),
         generation,
         active_subscribers.clone(),
-        ready_tx,
     );
-    if let Some((_, previous)) = active_subscribers
-        .write()
-        .await
-        .insert(session_id.to_string(), (generation, abort_handle))
+    if let Some((_, previous)) =
+        subscribers.insert(session_id.to_string(), (generation, abort_handle))
     {
         previous.abort();
     }
-    if wait_ready {
-        let _ = ready_rx.await;
-    }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn handle_message(
-    bot: Bot,
-    msg: Message,
-    agent_type: Arc<AgentType>,
-    claude_command: ClaudeCommand,
-    claude_config_dir: Arc<Option<String>>,
-    codex_command: CodexCommand,
-    working_dir: WorkingDir,
-    session_map: SessionMap,
-    active_subscribers: ActiveSubscribers,
+/// Replaces whatever is left of the conversation's session with a new worker, subscribes to it,
+/// and waits until it accepts prompts so that the next message is not sent too early.
+async fn start_session(
+    bot: &Bot,
+    context: &Arc<BotContext>,
+    key: &ConversationKey,
+    prompt: String,
 ) -> anyhow::Result<()> {
+    let session_id = key.session_id();
+    remove_and_abort_subscriber(&context.active_subscribers, &session_id).await;
+    tokio::task::spawn_blocking({
+        let (context, session_id) = (context.clone(), session_id.clone());
+        move || {
+            let opts = context.agents.spawn_options(
+                context.agents.agent,
+                Some(&prompt),
+                &context.working_dir,
+            );
+            session::respawn_session(&session_id, &opts)
+        }
+    })
+    .await??;
+    record_mapping(&context.session_map, key).await;
+    register_subscriber(
+        bot.clone(),
+        &session_id,
+        key,
+        &context.active_subscribers,
+        TailStart::Beginning,
+    )
+    .await;
+    let ready =
+        tokio::task::spawn_blocking(move || session_fifo::wait_until_ready(&session_id)).await?;
+    if !ready {
+        tracing::warn!("Telegram session worker did not become ready in time");
+    }
+    Ok(())
+}
+
+async fn handle_message(bot: Bot, msg: Message, context: Arc<BotContext>) -> anyhow::Result<()> {
+    let user_id = msg.from.as_ref().map(|user| user.id.0);
+    if !context.access.allows(user_id, msg.chat.id.0) {
+        tracing::debug!(
+            ?user_id,
+            chat_id = msg.chat.id.0,
+            "ignored Telegram message from outside the allowlist"
+        );
+        return Ok(());
+    }
     let text = match msg.text() {
         Some(t) => t.to_string(),
         None => return Ok(()),
@@ -319,31 +294,7 @@ async fn handle_message(
     tracing::debug!("received Telegram text message");
 
     if text == "/new" {
-        remove_and_abort_subscriber(&active_subscribers, &session_id).await;
-        {
-            let (at, sid, cc, ccd, coc, wd) = (
-                agent_type.clone(),
-                session_id.clone(),
-                claude_command.0.clone(),
-                claude_config_dir.clone(),
-                codex_command.0.clone(),
-                working_dir.0.clone(),
-            );
-            tokio::task::spawn_blocking(move || {
-                let opts = spawn_options(
-                    &at,
-                    &cc,
-                    (*ccd).as_deref(),
-                    &coc,
-                    Some("session renewed"),
-                    &wd,
-                );
-                session::respawn_session(&sid, &opts)
-            })
-            .await??
-        };
-        record_mapping(&session_map, &key).await;
-        register_subscriber(bot.clone(), &session_id, &key, &active_subscribers, true).await;
+        start_session(&bot, &context, &key, "session renewed".to_string()).await?;
 
         let _ = send_chunk_with_retry(|| {
             let mut req = bot.send_message(chat_id, "Session renewed.");
@@ -363,97 +314,42 @@ async fn handle_message(
     let _ = typing_req.await;
 
     let inspection = session_store::inspect_session(&session_id)?;
-    let dispatch = plan_telegram_session(inspection.as_ref());
+    let dispatch = session::plan_dispatch(inspection.as_ref());
     tracing::debug!(?dispatch, "evaluated Telegram session state");
+    if dispatch != SessionDispatchPlan::ReuseRunning {
+        return start_session(&bot, &context, &key, text).await;
+    }
 
-    let launched_fresh = match dispatch {
-        SessionDispatchPlan::ReuseRunning => false,
-        SessionDispatchPlan::RespawnStale => {
-            tracing::info!("cleaning up stale Telegram session and respawning");
-            remove_and_abort_subscriber(&active_subscribers, &session_id).await;
-            let (at, sid, cc, ccd, coc, txt, wd) = (
-                agent_type.clone(),
-                session_id.clone(),
-                claude_command.0.clone(),
-                claude_config_dir.clone(),
-                codex_command.0.clone(),
-                text.clone(),
-                working_dir.0.clone(),
-            );
-            tokio::task::spawn_blocking(move || {
-                let opts = spawn_options(&at, &cc, (*ccd).as_deref(), &coc, Some(&txt), &wd);
-                session::respawn_session(&sid, &opts)
-            })
-            .await??;
-            true
-        }
-        SessionDispatchPlan::LaunchNew => {
-            tracing::debug!("launching Telegram session");
-            let (at, sid, cc, ccd, coc, txt, wd) = (
-                agent_type.clone(),
-                session_id.clone(),
-                claude_command.0.clone(),
-                claude_config_dir.clone(),
-                codex_command.0.clone(),
-                text.clone(),
-                working_dir.0.clone(),
-            );
-            tokio::task::spawn_blocking(move || {
-                let opts = spawn_options(&at, &cc, (*ccd).as_deref(), &coc, Some(&txt), &wd);
-                session::launch_session_with_id(&sid, &opts)
-            })
-            .await??;
-            true
-        }
-    };
-    record_mapping(&session_map, &key).await;
-
-    let already_subscribed = active_subscribers.read().await.contains_key(&session_id);
+    record_mapping(&context.session_map, &key).await;
+    let already_subscribed = context
+        .active_subscribers
+        .read()
+        .await
+        .contains_key(&session_id);
     if !already_subscribed {
         register_subscriber(
             bot.clone(),
             &session_id,
             &key,
-            &active_subscribers,
-            launched_fresh,
+            &context.active_subscribers,
+            TailStart::End,
         )
         .await;
     }
 
-    if !launched_fresh {
-        let fifo_path = session_store::message_send_fifo_path(&session_id)?;
-        let text_for_fifo = text.clone();
-        let send_res = tokio::task::spawn_blocking(move || {
-            session_fifo::write_prompt_to_fifo(&fifo_path, &text_for_fifo)
-        })
-        .await?;
-
-        match send_res {
-            Ok(()) => {}
-            Err(session_fifo::SendPromptError::TargetNotRunning(_)) => {
-                tracing::info!("Telegram session exited before prompt write; respawning");
-                remove_and_abort_subscriber(&active_subscribers, &session_id).await;
-                let (at, sid, cc, ccd, coc, txt, wd) = (
-                    agent_type,
-                    session_id.clone(),
-                    claude_command.0,
-                    claude_config_dir,
-                    codex_command.0,
-                    text,
-                    working_dir.0,
-                );
-                tokio::task::spawn_blocking(move || {
-                    let opts = spawn_options(&at, &cc, (*ccd).as_deref(), &coc, Some(&txt), &wd);
-                    session::respawn_session(&sid, &opts)
-                })
-                .await??;
-                register_subscriber(bot, &session_id, &key, &active_subscribers, true).await;
-            }
-            Err(session_fifo::SendPromptError::Other(err)) => return Err(err),
+    let sent = tokio::task::spawn_blocking({
+        let text = text.clone();
+        move || session_fifo::send_prompt(&session_id, &text)
+    })
+    .await?;
+    match sent {
+        Ok(()) => Ok(()),
+        Err(session_fifo::SendPromptError::TargetNotRunning(_)) => {
+            tracing::info!("Telegram session exited before prompt write; respawning");
+            start_session(&bot, &context, &key, text).await
         }
+        Err(session_fifo::SendPromptError::Other(err)) => Err(err),
     }
-
-    Ok(())
 }
 
 async fn record_mapping(map: &SessionMap, key: &ConversationKey) {
@@ -476,13 +372,11 @@ async fn cleanup_subscriber_entry(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn spawn_output_subscriber_with_hooks<TF, TFut, MF, MFut>(
     session_id: String,
-    recv_fifo_path: PathBuf,
+    mut tail: OutputTail,
     generation: u64,
     active_subscribers: ActiveSubscribers,
-    ready_tx: tokio::sync::oneshot::Sender<()>,
     typing_interval: Duration,
     on_typing: TF,
     mut on_chunk: MF,
@@ -494,38 +388,6 @@ where
     MFut: Future<Output = ()> + Send + 'static,
 {
     let handle = tokio::spawn(async move {
-        for _ in 0..60 {
-            if recv_fifo_path.exists() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-
-        let stream = match tokio::time::timeout(
-            Duration::from_secs(6),
-            tokio::fs::OpenOptions::new()
-                .read(true)
-                .open(&recv_fifo_path),
-        )
-        .await
-        {
-            Ok(Ok(s)) => s,
-            Ok(Err(e)) => {
-                tracing::warn!(kind = ?e.kind(), "could not open Telegram session output");
-                let _ = ready_tx.send(());
-                cleanup_subscriber_entry(&active_subscribers, &session_id, generation).await;
-                return;
-            }
-            Err(_) => {
-                tracing::warn!("timed out waiting for Telegram session output writer");
-                let _ = ready_tx.send(());
-                cleanup_subscriber_entry(&active_subscribers, &session_id, generation).await;
-                return;
-            }
-        };
-
-        let _ = ready_tx.send(());
-
         let typing_active = Arc::new(AtomicBool::new(false));
         let typing_flag = typing_active.clone();
         let typing_handle = tokio::spawn(async move {
@@ -540,9 +402,15 @@ where
         // subscriber task is cancelled via `AbortHandle::abort()`.
         let _typing_guard = AbortOnDrop(typing_handle.abort_handle());
 
-        let mut lines = tokio::io::BufReader::new(stream).lines();
-
-        while let Ok(Some(line)) = lines.next_line().await {
+        loop {
+            let line = match tail.next_line().await {
+                Ok(Some(line)) => line,
+                Ok(None) => break,
+                Err(error) => {
+                    tracing::warn!(%error, "could not read Telegram session output");
+                    break;
+                }
+            };
             if line.trim().is_empty() {
                 continue;
             }
@@ -584,11 +452,10 @@ where
 fn spawn_output_subscriber(
     bot: Bot,
     session_id: String,
-    recv_fifo_path: PathBuf,
+    tail: OutputTail,
     key: ConversationKey,
     generation: u64,
     active_subscribers: ActiveSubscribers,
-    ready_tx: tokio::sync::oneshot::Sender<()>,
 ) -> AbortHandle {
     let chat_id = ChatId(key.chat_id);
     let thread_id = key.thread_id;
@@ -597,10 +464,9 @@ fn spawn_output_subscriber(
 
     spawn_output_subscriber_with_hooks(
         session_id,
-        recv_fifo_path,
+        tail,
         generation,
         active_subscribers,
-        ready_tx,
         Duration::from_secs(4),
         move || {
             let bot = typing_bot.clone();
@@ -637,7 +503,7 @@ fn spawn_output_subscriber(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::OpenOptionsExt;
+    use std::io::Write;
     use std::sync::atomic::AtomicUsize;
     use teloxide::types::Seconds;
 
@@ -702,31 +568,6 @@ mod tests {
         assert!(resolve_working_dir(Some(missing)).is_err());
     }
 
-    #[test]
-    fn stale_and_corrupt_sessions_trigger_respawn_while_running_is_reused() {
-        assert_eq!(plan_telegram_session(None), SessionDispatchPlan::LaunchNew);
-        for (status, expected) in [
-            (SessionStatus::Running, SessionDispatchPlan::ReuseRunning),
-            (SessionStatus::Stale, SessionDispatchPlan::RespawnStale),
-            (
-                SessionStatus::MissingMetadata,
-                SessionDispatchPlan::RespawnStale,
-            ),
-            (
-                SessionStatus::InvalidMetadata,
-                SessionDispatchPlan::RespawnStale,
-            ),
-        ] {
-            let inspection = SessionInspection {
-                session_id: "-42:0".to_string(),
-                status,
-                pid: Some(1234),
-                cwd: Some("/tmp".to_string()),
-            };
-            assert_eq!(plan_telegram_session(Some(&inspection)), expected);
-        }
-    }
-
     #[tokio::test]
     async fn send_chunk_with_retry_retries_bounded_retry_after() {
         let mut attempts = 0usize;
@@ -758,26 +599,22 @@ mod tests {
         let tmp = tempfile::tempdir().expect("tempdir");
         let root = tmp.path().join("sessions");
         session_store::create_session_dir_at(&root, "abort-test").unwrap();
-        let recv_fifo = session_store::message_receive_fifo_path_at(&root, "abort-test");
-
-        let mut writer = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .custom_flags(libc::O_NONBLOCK)
-            .open(&recv_fifo)
-            .unwrap();
+        let tail = OutputTail::open_at(&root, "abort-test", TailStart::Beginning).unwrap();
+        let mut writer = session::output::open_log_for_append(&session_store::output_log_path_at(
+            &root,
+            "abort-test",
+        ))
+        .unwrap();
 
         let active: ActiveSubscribers = Arc::new(RwLock::new(HashMap::new()));
         let typing_ticks = Arc::new(AtomicUsize::new(0));
         let ticks_clone = typing_ticks.clone();
-        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
 
         let abort_handle = spawn_output_subscriber_with_hooks(
             "abort-test".to_string(),
-            recv_fifo,
+            tail,
             1,
             active.clone(),
-            ready_tx,
             Duration::from_millis(15),
             move || {
                 let c = ticks_clone.clone();
@@ -787,10 +624,8 @@ mod tests {
             },
             |_chunk| async {},
         );
-        ready_rx.await.unwrap();
 
         // Activate typing by sending a User message.
-        use std::io::Write;
         writeln!(
             writer,
             "{{\"type\":\"user\",\"message\":{{\"content\":[]}}}}"
@@ -821,26 +656,21 @@ mod tests {
         let tmp = tempfile::tempdir().expect("tempdir");
         let root = tmp.path().join("sessions");
         session_store::create_session_dir_at(&root, "eof-test").unwrap();
-        let recv_fifo = session_store::message_receive_fifo_path_at(&root, "eof-test");
-
-        let mut writer = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .custom_flags(libc::O_NONBLOCK)
-            .open(&recv_fifo)
-            .unwrap();
+        let tail = OutputTail::open_at(&root, "eof-test", TailStart::Beginning).unwrap();
+        let mut writer = session::output::open_log_for_append(&session_store::output_log_path_at(
+            &root, "eof-test",
+        ))
+        .unwrap();
 
         let active: ActiveSubscribers = Arc::new(RwLock::new(HashMap::new()));
         let delivered = Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
         let delivered_clone = delivered.clone();
-        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
 
         let abort_handle = spawn_output_subscriber_with_hooks(
             "eof-test".to_string(),
-            recv_fifo,
+            tail,
             7,
             active.clone(),
-            ready_tx,
             Duration::from_secs(60),
             || async {},
             move |chunk| {
@@ -854,9 +684,7 @@ mod tests {
             .write()
             .await
             .insert("eof-test".to_string(), (7, abort_handle));
-        ready_rx.await.unwrap();
 
-        use std::io::Write;
         // Emit one whitespace-only assistant message (must be skipped) and one real message.
         writeln!(
             writer,
@@ -869,8 +697,8 @@ mod tests {
         )
         .unwrap();
 
-        // Drop writer to close sole write end and trigger EOF.
-        drop(writer);
+        // Removing the session directory ends the stream.
+        session_store::cleanup_session_dir_at(&root, "eof-test");
 
         let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
         while active.read().await.contains_key("eof-test") && tokio::time::Instant::now() < deadline
@@ -879,7 +707,7 @@ mod tests {
         }
         assert!(
             !active.read().await.contains_key("eof-test"),
-            "subscriber must remove its active_subscribers entry on FIFO EOF"
+            "subscriber must remove its active_subscribers entry when the session ends"
         );
         assert_eq!(*delivered.lock().await, vec!["hello telegram".to_string()]);
     }

@@ -85,6 +85,30 @@ jobs:
       - run: cargo check --all-features
       - run: cargo test --all-features
 
+  nix:
+    name: Nix
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    needs: [fmt-check]
+    env:
+      NIX_VERSION: 2.35.4
+      NIX_INSTALLER_SHA256: 118c3dfa04bdc946b3f577365b9a295607142c9b920e2c07b184e266d62b1ee1
+      NIX_CONFIG: experimental-features = nix-command flakes
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - name: Install Nix
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/install-nix" "https://releases.nixos.org/nix/nix-$NIX_VERSION/install"
+          echo "$NIX_INSTALLER_SHA256  $RUNNER_TEMP/install-nix" | sha256sum --check
+          sh "$RUNNER_TEMP/install-nix" --daemon --yes
+          echo /nix/var/nix/profiles/default/bin >> "$GITHUB_PATH"
+      - name: Build the package, check the formatting, and verify the Lean proofs
+        run: nix flake check --print-build-logs
+      - name: Check that the development shell provides the pinned toolchain
+        run: |
+          pinned="$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)"
+          nix develop --command rustc --version | grep -F "rustc $pinned "
+
   coverage:
     name: Code Coverage
     runs-on: ubuntu-latest
