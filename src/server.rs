@@ -240,39 +240,80 @@ pub fn running_server_pid() -> Option<u32> {
     running_server_pid_at(&dir)
 }
 
-pub fn spawn_via_server(argv: Vec<String>) -> anyhow::Result<u32> {
-    if running_server_pid().is_none() {
-        anyhow::bail!("server is not running. start it with `cagent server start-server`");
+const SPAWNED_WITHOUT_PID: &str = "spawned process has no PID";
+
+pub enum SpawnError {
+    Failed(anyhow::Error),
+    Uncertain(anyhow::Error),
+}
+
+pub fn spawn_via_server(root: &Path, argv: Vec<String>) -> Result<u32, SpawnError> {
+    let state = cagent_state_dir().map_err(SpawnError::Failed)?;
+    if running_server_pid_at(&state).is_none() {
+        return Err(SpawnError::Failed(anyhow::anyhow!(
+            "server is not running. start it with `cagent server start-server`"
+        )));
     }
+    request_spawn(
+        root,
+        argv,
+        server_socket_path_at(&state),
+        Duration::from_secs(3),
+    )
+}
+
+pub(crate) fn request_spawn(
+    root: &Path,
+    argv: Vec<String>,
+    socket_path: PathBuf,
+    timeout: Duration,
+) -> Result<u32, SpawnError> {
+    use SpawnError::{Failed, Uncertain};
+
     tracing::debug!("requesting worker spawn");
-    let socket_path = server_socket_path_at(&cagent_state_dir()?);
-    let session_root = Some(session_root()?);
+    let req = SpawnRequest {
+        argv,
+        session_root: Some(root.to_owned()),
+    };
     std::thread::spawn(move || {
-        let req = SpawnRequest { argv, session_root };
         let client = reqwest::blocking::Client::builder()
             .unix_socket(socket_path)
             .no_proxy()
-            .timeout(Duration::from_secs(3))
-            .build()?;
-        let resp: SpawnResponse = client
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(timeout)
+            .build()
+            .map_err(|e| Failed(e.into()))?;
+        let request = client
             .post("http://localhost/spawn")
             .json(&req)
-            .send()?
-            .json()?;
-        if resp.ok {
-            tracing::info!("spawned pid={:?}", resp.pid);
-            resp.pid
-                .ok_or_else(|| anyhow::anyhow!("server returned no pid"))
-        } else {
-            tracing::error!("spawn failed: {:?}", resp.error);
-            anyhow::bail!(
-                resp.error
-                    .unwrap_or_else(|| "server request failed".to_string())
-            )
+            .build()
+            .map_err(|e| Failed(e.into()))?;
+        // Once sent, a lost response cannot rule out a running worker.
+        let resp: SpawnResponse = client
+            .execute(request)
+            .map_err(|e| {
+                if e.is_connect() && !e.is_timeout() {
+                    Failed(e.into())
+                } else {
+                    Uncertain(e.into())
+                }
+            })?
+            .json()
+            .map_err(|e| Uncertain(e.into()))?;
+        match (resp.ok, resp.pid, resp.error) {
+            (true, Some(pid), None) => {
+                tracing::info!("spawned pid={pid}");
+                Ok(pid)
+            }
+            (false, None, Some(reason)) if reason == SPAWNED_WITHOUT_PID => {
+                Err(Uncertain(anyhow::Error::msg(reason)))
+            }
+            (false, None, Some(reason)) => Err(Failed(anyhow::Error::msg(reason))),
+            _ => Err(Uncertain(anyhow::anyhow!("invalid spawn response"))),
         }
     })
     .join()
-    .map_err(|_| anyhow::anyhow!("spawn_via_server thread panicked"))?
+    .map_err(|_| Uncertain(anyhow::anyhow!("spawn_via_server thread panicked")))?
 }
 
 async fn health() -> &'static str {
@@ -333,7 +374,7 @@ async fn spawn_handler(
                     Json(SpawnResponse {
                         ok: false,
                         pid: None,
-                        error: Some("spawned process has no PID".to_string()),
+                        error: Some(SPAWNED_WITHOUT_PID.to_string()),
                     }),
                 );
             };

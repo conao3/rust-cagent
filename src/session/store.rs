@@ -173,7 +173,14 @@ pub fn create_session_dir_at(root: &Path, session_id: &str) -> anyhow::Result<Pa
     ensure_secure_dir(root)?;
 
     let dir = session_dir_at(root, session_id);
-    ensure_secure_dir(&dir)?;
+    // Only the caller that wins mkdir may initialize or roll back this session.
+    match fs::DirBuilder::new().mode(0o700).create(&dir) {
+        Ok(()) => verify_secure_dir(&dir)?,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            anyhow::bail!("session {session_id} already exists");
+        }
+        Err(e) => return Err(e.into()),
+    }
 
     let fifo = message_send_fifo_path_at(root, session_id);
     if fs::symlink_metadata(&fifo).is_err() {
@@ -188,10 +195,6 @@ pub fn create_session_dir_at(root: &Path, session_id: &str) -> anyhow::Result<Pa
     Ok(dir)
 }
 
-pub fn create_session_dir(session_id: &str) -> anyhow::Result<PathBuf> {
-    create_session_dir_at(&session_root()?, session_id)
-}
-
 pub fn cleanup_session_dir_at(root: &Path, session_id: &str) {
     if validate_session_id(session_id).is_err() {
         return;
@@ -199,12 +202,6 @@ pub fn cleanup_session_dir_at(root: &Path, session_id: &str) {
     let dir = session_dir_at(root, session_id);
     if fs::symlink_metadata(&dir).is_ok_and(|meta| meta.file_type().is_dir()) {
         let _ = fs::remove_dir_all(&dir);
-    }
-}
-
-pub fn cleanup_session_dir(session_id: &str) {
-    if let Ok(root) = session_root() {
-        cleanup_session_dir_at(&root, session_id);
     }
 }
 
@@ -500,12 +497,6 @@ pub fn force_kill_session_at(root: &Path, session_id: &str) {
         let _ = terminate_process_group(meta.pid, meta.start_ticks, TERMINATE_GRACE);
     }
     cleanup_session_dir_at(root, session_id);
-}
-
-pub fn force_kill_session(session_id: &str) {
-    if let Ok(root) = session_root() {
-        force_kill_session_at(&root, session_id);
-    }
 }
 
 #[cfg(test)]
