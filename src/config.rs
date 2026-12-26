@@ -13,6 +13,7 @@ pub struct AgentDefaults {
     pub claude_command: String,
     pub claude_config_dir: Option<String>,
     pub codex_command: String,
+    pub acp_command: String,
 }
 
 impl Default for AgentDefaults {
@@ -22,6 +23,7 @@ impl Default for AgentDefaults {
             claude_command: "claude".to_string(),
             claude_config_dir: None,
             codex_command: "codex".to_string(),
+            acp_command: "acp".to_string(),
         }
     }
 }
@@ -38,6 +40,7 @@ impl AgentDefaults {
                 self.claude_command.as_str(),
                 self.claude_config_dir.as_deref(),
             ),
+            SessionAgent::Acp => (self.acp_command.as_str(), None),
             SessionAgent::Codex => (self.codex_command.as_str(), None),
         };
         SpawnSessionOptions {
@@ -63,6 +66,7 @@ struct RawConfig {
     claude_command: Option<String>,
     claude_config_dir: Option<PathBuf>,
     codex_command: Option<String>,
+    acp_command: Option<String>,
     telegram: Option<TelegramConfig>,
 }
 
@@ -147,6 +151,7 @@ pub fn load_from(path: &Path) -> anyhow::Result<Config> {
         claude_config_dir: raw
             .claude_config_dir
             .map(|dir| dir.to_string_lossy().into_owned()),
+        acp_command: raw.acp_command.unwrap_or(defaults.acp_command),
         codex_command: raw.codex_command.unwrap_or(defaults.codex_command),
     };
     tracing::info!("config loaded: agent={}", agents.agent.as_str());
@@ -206,6 +211,23 @@ mod tests {
 
         std::os::unix::fs::symlink(tmp.path().join("nowhere"), &missing).unwrap();
         assert!(load_from(&missing).is_err(), "dangling symlink must fail");
+    }
+
+    #[test]
+    fn acp_defaults_propagate_to_telegram_and_cron_workers() {
+        let config = load_text(
+            r#"agent = "acp"
+acp_command = "custom-agent"
+claude_config_dir = "/unused"
+"#,
+        )
+        .unwrap();
+        let opts = config
+            .agents
+            .spawn_options(config.agents.agent, None, Path::new("/"));
+        assert_eq!(opts.agent, SessionAgent::Acp);
+        assert_eq!(opts.agent_command, "custom-agent");
+        assert!(opts.claude_config_dir.is_none());
     }
 
     #[test]

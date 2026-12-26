@@ -19,7 +19,7 @@ use output::{OutputFormat, Response};
 #[command(
     name = "cagent",
     version,
-    about = "Local session manager for Claude/Codex with CLI and Telegram interfaces"
+    about = "Local session manager for Claude, Codex and ACP with CLI and Telegram interfaces"
 )]
 struct Cli {
     /// Output format
@@ -37,11 +37,11 @@ enum Command {
     /// Run the supervisor that spawns session workers, runs cron jobs, and answers Telegram
     #[command(subcommand)]
     Server(ServerCommand),
-    /// Create, list, attach to, prompt, and kill Claude/Codex sessions
+    /// Create, list, attach to, prompt, and kill Claude, Codex and ACP sessions
     #[command(subcommand)]
     Session(SessionCommand),
     /// Store, list, and delete the cron jobs that the server runs
-    #[command(subcommand, name = "cron-job")]
+    #[command(subcommand, name = "cron-job", visible_alias = "cron")]
     CronJob(CronJobCommand),
 }
 
@@ -83,6 +83,14 @@ enum SessionCommand {
 
 #[derive(Subcommand)]
 enum CronJobCommand {
+    /// Show upcoming local firing times and simultaneous jobs without running them
+    Forecast {
+        #[arg(long, value_enum, default_value = "24h")]
+        horizon: Horizon,
+        /// Include a proposed schedule without saving it
+        #[arg(long)]
+        cron_expression: Option<String>,
+    },
     /// Store a cron job definition
     #[command(name = "create-cron-job")]
     Create(CreateCronJobArgs),
@@ -99,6 +107,7 @@ enum CronJobCommand {
 enum Agent {
     Claude,
     Codex,
+    Acp,
 }
 
 impl Agent {
@@ -106,6 +115,7 @@ impl Agent {
         match self {
             Agent::Claude => "claude",
             Agent::Codex => "codex",
+            Agent::Acp => "acp",
         }
     }
 
@@ -113,6 +123,7 @@ impl Agent {
         match self {
             Agent::Claude => SessionAgent::Claude,
             Agent::Codex => SessionAgent::Codex,
+            Agent::Acp => SessionAgent::Acp,
         }
     }
 }
@@ -122,6 +133,7 @@ impl From<SessionAgent> for Agent {
         match agent {
             SessionAgent::Claude => Agent::Claude,
             SessionAgent::Codex => Agent::Codex,
+            SessionAgent::Acp => Agent::Acp,
         }
     }
 }
@@ -131,7 +143,7 @@ struct AgentArgs {
     /// Agent that runs in the session
     #[arg(long, value_enum)]
     agent: Agent,
-    /// Command that starts the agent (defaults to `claude` or `codex`)
+    /// Command that starts the agent (defaults to the agent name)
     #[arg(long)]
     agent_command: Option<String>,
     /// CLAUDE_CONFIG_DIR of the Claude session (claude only)
@@ -153,7 +165,7 @@ impl AgentArgs {
     }
 
     fn validate(&self) -> Result<()> {
-        if self.agent == Agent::Codex && self.claude_config_dir.is_some() {
+        if self.agent != Agent::Claude && self.claude_config_dir.is_some() {
             return Err(parameter(
                 "--claude-config-dir applies only to --agent claude",
             ));
@@ -253,6 +265,14 @@ struct SendPromptArgs {
     /// Prompt text (file:///dev/stdin reads standard input)
     #[arg(long, allow_hyphen_values = true)]
     prompt: String,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum Horizon {
+    #[value(name = "24h")]
+    Day,
+    #[value(name = "7d")]
+    Week,
 }
 
 #[derive(Args)]
@@ -513,6 +533,15 @@ async fn run() -> Result<()> {
                         )
                         .await
                     }
+                    Agent::Acp => {
+                        crate::agent::acp::run_server(
+                            &args.session_id,
+                            agent.agent_command(),
+                            agent.initial_prompt.as_deref(),
+                            &cwd,
+                        )
+                        .await
+                    }
                     Agent::Codex => {
                         crate::agent::codex::run::run_server(
                             &args.session_id,
@@ -599,6 +628,25 @@ async fn run() -> Result<()> {
             }
         },
         Command::CronJob(command) => match command {
+            CronJobCommand::Forecast {
+                horizon,
+                cron_expression,
+            } => {
+                let candidate = cron_expression
+                    .as_deref()
+                    .map(crate::cron::expression::CronExpression::parse)
+                    .transpose()
+                    .map_err(|error| parameter(format!("invalid --cron-expression: {error}")))?;
+                let jobs = crate::cron::storage::list().map_err(failed)?;
+                let hours = match horizon {
+                    Horizon::Day => 24,
+                    Horizon::Week => 168,
+                };
+                let forecast =
+                    crate::cron::forecast::forecast(&jobs, candidate, chrono::Local::now(), hours)
+                        .map_err(failed)?;
+                ("forecast", to_value(&forecast)?)
+            }
             CronJobCommand::Create(args) => {
                 crate::cron::expression::CronExpression::parse(&args.cron_expression)
                     .map_err(|error| parameter(format!("invalid --cron-expression: {error}")))?;

@@ -522,3 +522,63 @@ fn send_prompt_reads_piped_dev_stdin_and_does_not_trigger_debug_on_prompt_value(
     let parsed2: Value = serde_json::from_str(frame_line.trim()).expect("frame2 json");
     assert_eq!(parsed2["prompt"], "--debug");
 }
+
+#[test]
+fn forecast_compares_proposed_acp_schedule_without_writing_or_exposing_prompts() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path();
+    let created = output_json(invoke(
+        root,
+        &[
+            "cron-job",
+            "create-cron-job",
+            "--agent",
+            "acp",
+            "--cron-expression",
+            "0 * * * *",
+            "--prompt",
+            "private prompt",
+        ],
+    ));
+    let path = root.join("config/cagent/cron.json");
+    let before = fs::read(&path).unwrap();
+    let report = output_json(invoke(
+        root,
+        &["cron", "forecast", "--cron-expression", "0 * * * *"],
+    ));
+    assert_eq!(report["HorizonHours"], 24);
+    assert_eq!(report["PeakConcurrency"], 2);
+    assert_eq!(
+        report["Windows"][0]["JobIds"],
+        json!([created["CronJob"]["JobId"], "proposed"])
+    );
+    assert_eq!(report["Windows"][0]["Contention"], true);
+    assert!(!report.to_string().contains("private prompt"));
+    for format in ["text", "table"] {
+        let output = invoke(
+            root,
+            &[
+                "cron-job",
+                "forecast",
+                "--horizon",
+                "7d",
+                "--output",
+                format,
+            ],
+        );
+        assert!(output.status.success());
+        assert!(
+            String::from_utf8_lossy(&output.stdout)
+                .contains(created["CronJob"]["JobId"].as_str().unwrap())
+        );
+    }
+    for flag in ["--horizon", "--cron-expression"] {
+        assert_eq!(
+            invoke(root, &["cron", "forecast", flag, "invalid"])
+                .status
+                .code(),
+            Some(252)
+        );
+    }
+    assert_eq!(fs::read(path).unwrap(), before);
+}

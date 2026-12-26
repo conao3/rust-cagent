@@ -13,7 +13,7 @@ use super::storage::{self, CronJob};
 
 const MINUTE: Duration = Duration::from_secs(60);
 
-fn cron_time<T: Datelike + Timelike>(time: &T) -> CronTime {
+pub(super) fn cron_time<T: Datelike + Timelike>(time: &T) -> CronTime {
     CronTime {
         minute: time.minute(),
         hour: time.hour(),

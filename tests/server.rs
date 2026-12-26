@@ -246,3 +246,68 @@ fn server_refuses_an_invalid_telegram_configuration() {
         assert!(!root.join("state/cagent/server.sock").exists());
     }
 }
+
+#[test]
+fn acp_streams_reuses_session_and_cancels_on_shutdown() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path();
+    let _server = Server::start(root);
+    let agent = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fake-acp");
+    let created = json_output(
+        cagent(root)
+            .args([
+                "session",
+                "create-session",
+                "--agent",
+                "acp",
+                "--session-id",
+                "e2e",
+                "--initial-prompt",
+                "hello\nworld",
+                "--cwd",
+            ])
+            .arg(root)
+            .arg("--agent-command")
+            .arg(agent)
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(created["Agent"], "acp");
+    let mut attached = Attached::new(root, &[]);
+    let next_delta = || {
+        let line = attached
+            .lines
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap();
+        serde_json::from_str::<Value>(&line).unwrap()
+    };
+    assert_eq!(attached.next_text(), "hello\nworld");
+    assert_eq!(next_delta(), json!({"type":"progress","delta":"first "}));
+    assert_eq!(next_delta(), json!({"type":"progress","delta":"reply"}));
+    assert_eq!(attached.next_text(), "first reply");
+    json_output(
+        cagent(root)
+            .args([
+                "session",
+                "send-prompt",
+                "--session-id",
+                "e2e",
+                "--prompt",
+                "again",
+            ])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(attached.next_text(), "again");
+    assert_eq!(next_delta()["delta"], "waiting");
+    json_output(
+        cagent(root)
+            .args(["session", "kill-session", "--session-id", "e2e"])
+            .output()
+            .unwrap(),
+    );
+    assert!(root.join("shutdown").exists());
+    wait_for("ACP subscriber exit", || {
+        attached.child.try_wait().unwrap().is_some()
+    });
+}

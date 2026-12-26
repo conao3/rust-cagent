@@ -1,0 +1,30 @@
+#!/bin/sh
+set -eu
+# Remain available to observe cancellation during a group shutdown.
+trap '' TERM INT
+expect() {
+    IFS= read -r frame
+    for field in "$@"; do
+        case "$frame" in
+            *"$field"*) ;;
+            *) exit 1 ;;
+        esac
+    done
+}
+
+expect '"jsonrpc":"2.0"' '"method":"initialize"' '"protocolVersion":1'
+echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{}}}'
+expect '"method":"session/new"' '"mcpServers":[]' '"cwd":"/'
+echo '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"remote"}}'
+expect '"method":"session/prompt"' '"sessionId":"remote"' '"prompt":[{"type":"text","text":"hello\nworld"}]'
+echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"other","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"wrong"}}}}'
+echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"remote","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"first "}}}}'
+echo '{"jsonrpc":"2.0","id":3,"method":"session/request_permission","params":{"sessionId":"remote","options":[]}}'
+expect '"id":3' '"outcome":{"outcome":"cancelled"}'
+echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"remote","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"reply"}}}}'
+echo '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}'
+expect '"method":"session/prompt"' '"sessionId":"remote"' '"text":"again"'
+echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"remote","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"waiting"}}}}'
+expect '"method":"session/cancel"' '"sessionId":"remote"'
+if IFS= read -r frame; then exit 1; fi
+touch shutdown

@@ -1,6 +1,6 @@
-<p align="center"><img src="docs/assets/banner.png" alt="cagent: Run Claude and Codex sessions from the command line or Telegram" width="880"></p>
+<p align="center"><img src="docs/assets/banner.png" alt="cagent: Run Claude, Codex and ACP sessions from the command line or Telegram" width="880"></p>
 
-<p align="center"><strong>Run Claude and Codex sessions from the command line or Telegram</strong></p>
+<p align="center"><strong>Run Claude, Codex and ACP sessions from the command line or Telegram</strong></p>
 
 <p align="center"><a href="https://github.com/conao3/rust-cagent/actions/workflows/ci.yml"><img src="https://github.com/conao3/rust-cagent/actions/workflows/ci.yml/badge.svg?branch=master" alt="CI"></a> <a href="https://crates.io/crates/cagent"><img src="https://img.shields.io/crates/v/cagent.svg" alt="Crates.io"></a> <a href="https://github.com/conao3/rust-cagent/releases"><img src="https://img.shields.io/github/v/tag/conao3/rust-cagent" alt="Latest tag"></a> <a href="https://github.com/conao3/rust-cagent/stargazers"><img src="https://img.shields.io/github/stars/conao3/rust-cagent?style=flat" alt="GitHub stars"></a></p>
 
@@ -8,7 +8,7 @@
 
 <h1>cagent</h1>
 
-`cagent` is a local session manager for Claude and Codex with CLI and Telegram interfaces. The name `cagent` is short for CLI agent.
+`cagent` is a local session manager for Claude, Codex and ACP with CLI and Telegram interfaces. The name `cagent` is short for CLI agent.
 
 ### Why cagent?
 
@@ -72,7 +72,7 @@ nix profile install github:conao3/rust-cagent
 
 ### Runtime prerequisites
 
-- `claude` and/or `codex` available in `PATH` (or configured via `--agent-command` / `config.toml`)
+- At least one of `claude`, `codex` or an ACP agent available in `PATH` (or configured via `--agent-command` / `config.toml`)
 - `~/.config/cagent/config.toml` with a `[telegram]` table to use the Telegram responder (optional)
 
 ## Usage
@@ -118,15 +118,19 @@ In another terminal:
 cagent session create-session --agent claude
 # or
 cagent session create-session --agent codex
+# or
+cagent session create-session --agent acp --agent-command /path/to/my-agent
 ```
 
 The command prints `{"SessionId": "...", "Agent": "..."}`. Optional flags:
 
 - `--session-id <id>`: use an explicit session ID instead of a random 8-digit hex ID
-- `--agent-command <cmd>`: override the executable name or path (defaults to `claude` or `codex`)
+- `--agent-command <cmd>`: override the executable name or path (defaults to the agent name)
 - `--claude-config-dir <dir>`: set `CLAUDE_CONFIG_DIR` for both the Claude child process and its `.jsonl` session watcher (`--agent claude` only)
 - `--initial-prompt <text>`: send an initial prompt on startup (hyphen-leading values are accepted)
 - `--cwd <dir>`: working directory for the session worker (defaults to the caller's current directory)
+
+For Agent Client Protocol (ACP) v1, use an executable that speaks JSON-RPC over standard input and output. Use a wrapper script if the agent needs startup flags. Configure authentication before launch. The client sends text prompts, streams text deltas to attached sessions and sends the assembled reply to Telegram. It cancels interactive permission requests and advertises no filesystem or terminal capabilities.
 
 To validate parameters without contacting the server or allocating state, pass `--dry-run`:
 
@@ -166,9 +170,10 @@ cagent session prune-sessions
 Configuration file: `~/.config/cagent/config.toml` (or `$XDG_CONFIG_HOME/cagent/config.toml`)
 
 ```toml
-agent = "claude" # or "codex"
+agent = "claude" # or "codex" or "acp"
 claude_command = "claude"
 codex_command = "codex"
+acp_command = "/path/to/my-agent"
 # claude_config_dir = "/path/to/.claude"
 
 [telegram]
@@ -200,7 +205,7 @@ cagent cron-job delete-cron-job --job-id <job_id>
 Optional flags of `create-cron-job`:
 
 - `--session-id <id>`: session that receives the prompt (defaults to `cron-<job_id>`). A running session gets the prompt as its next input; otherwise the server starts the session with the prompt. The same session is used for every run.
-- `--agent claude|codex`: agent of a session that the job starts (defaults to `agent` in `config.toml`). The commands come from `claude_command` and `codex_command` in `config.toml`.
+- `--agent claude|codex|acp`: agent of a session that the job starts (defaults to `agent` in `config.toml`). The commands come from `claude_command`, `codex_command` and `acp_command` in `config.toml`.
 - `--cwd <dir>`: working directory of a session that the job starts (defaults to the caller's current directory)
 
 The expression has five numeric fields, `minute hour day-of-month month day-of-week`, evaluated in the server's local time zone:
@@ -211,6 +216,17 @@ The expression has five numeric fields, `minute hour day-of-month month day-of-w
 - Minutes that pass while the server is stopped or the host is suspended are skipped.
 
 An invalid expression exits with `252`. A corrupt `cron.json` returns an error (exit code `255`) instead of being silently overwritten.
+
+### Forecast contention
+
+Run a read-only forecast before adding a job. Use the same local time zone as the server.
+
+```bash
+cagent cron forecast
+cagent cron forecast --horizon 7d --cron-expression "0 9 * * 1-5" --output table
+```
+
+The default horizon is `24h`. Each window lists the job IDs due in one minute, starting with the next minute. An optional `--cron-expression` appears as `proposed` without changing the store. `Contention` marks minutes with two or more starts, `ContentionMinutes` counts them and `PeakConcurrency` gives the largest number due together. These counts measure scheduled starts. Job durations and dispatch delays are unknown.
 
 ## Development
 

@@ -16,6 +16,7 @@ use store::{SessionInspection, SessionStatus};
 pub enum SessionAgent {
     Claude,
     Codex,
+    Acp,
 }
 
 impl SessionAgent {
@@ -23,6 +24,7 @@ impl SessionAgent {
         match self {
             Self::Claude => "claude",
             Self::Codex => "codex",
+            Self::Acp => "acp",
         }
     }
 }

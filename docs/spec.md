@@ -12,8 +12,8 @@ Layer dependencies remain one-way across runtime boundaries:
 
 - `server` -> `communication` -> `session` <- `agent`
 - `server` -> `cron` -> `session`
-- `communication` must not own agent process lifecycle internals or depend directly on `agent/claude` or `agent/codex`.
-- `agent` runtimes (`claude`, `codex`) depend on the shared `session` contract rather than on each other or Telegram.
+- `communication` must not own agent process lifecycle internals or depend directly on `agent/claude`, `agent/codex` or `agent/acp`.
+- `agent` runtimes (`claude`, `codex`, `acp`) depend on the shared `session` contract rather than on each other or Telegram.
 
 ### Source Directory Mapping
 
@@ -23,6 +23,7 @@ Layer dependencies remain one-way across runtime boundaries:
 | `src/server.rs` | `server` layer | Foreground supervisor (`server start-server`), `flock`-locked `server-pid` management, graceful `SIGINT`/`SIGTERM` shutdown, and the owner-only Unix socket `server.sock` with `GET /health` and `POST /spawn` (restricted to `session run-session`, with child reaping) |
 | `src/session/` | Shared session contract | Session ID validation, secure `0700` session directory lifecycle (`store.rs`), JSON-framed non-blocking prompt FIFO (`fifo.rs`), append-only output log and its subscribers (`output.rs`), shared `SessionMessage` types (`message.rs`), process group identity and termination (`process.rs`), and worker launch and dispatch-plan helpers (`mod.rs`) |
 | `src/agent/claude/` | `agent` layer (Claude) | PTY launch and continuous master output draining (`pty.rs`), `CLAUDE_CONFIG_DIR` propagation and wrapper resolution, and `.jsonl` transcript tail (`transcript.rs`, `run.rs`) |
+| `src/agent/acp.rs` | `agent` layer (ACP) | ACP v1 stdio session, text streaming and cancellation |
 | `src/agent/codex/` | `agent` layer (Codex) | JSON-RPC 2.0 `codex app-server` client with notification buffering and request timeouts (`client.rs`, `protocol.rs`) and turn execution loop (`run.rs`) |
 | `src/telegram/` | `communication` layer | Sender and chat allowlist (`access.rs`), deterministic `<chat_id>:<topic_id>` mapping (`mapping.rs`), `/new` session reset, stale-session auto-respawn, output chunking and rate-limit retry (`format.rs`, `bot.rs`) |
 | `src/cron/` | Scheduler | Atomic CRUD storage for cron jobs in `cron.json` (`storage.rs`), five-field expression parser and matcher (`expression.rs`), and per-minute dispatch to sessions (`scheduler.rs`) |
@@ -47,7 +48,7 @@ The server layer is the process supervisor and daemon entrypoint.
 ### Out of Scope
 
 - Telegram message parsing and mapping logic.
-- Claude PTY or Codex JSON-RPC protocol internals.
+- Claude PTY, ACP or Codex JSON-RPC protocol internals.
 
 ## 2. Communication Layer
 
@@ -99,18 +100,20 @@ Output log contract:
 
 ### Responsibility
 
-The agent layer encapsulates Claude and Codex runtime behavior behind the shared `src/session/` contract.
+The agent layer encapsulates Claude, Codex and ACP runtime behavior behind the shared `src/session/` contract.
 
 - Writes `meta.json` and removes the session directory on exit.
 - Runs each worker in its explicit `--cwd` directory without relying on global `set_current_dir`.
 - Reads framed prompts from `message_send.fifo`:
   - Claude workers wrap prompts in bracketed paste sequences (`ESC [200~ ... ESC [201~`) followed by carriage return on the PTY master, while draining PTY master output until `EOF`.
   - Codex workers send each prompt as a single `turn/start` JSON-RPC 2.0 request and exit cleanly when the `codex app-server` stream closes.
+  - ACP workers negotiate protocol version 1 with `initialize`, call `session/new` with an absolute working directory and send one `session/prompt` at a time. Text chunks from matching `session/update` notifications produce `progress` deltas and one assembled `assistant` message on completion. On interrupt or termination the worker attempts `session/cancel` for an active turn and closes stdin.
 - Claude workers start `claude` with `--session-id <uuid>`, using a new UUID for every worker, and follow only the transcript `projects/*/<uuid>.jsonl` in the Claude config directory.
 - Appends `SessionMessage` lines to `output.jsonl` and writes the remaining lines before the session directory is removed.
 
 ## 4. Cron Layer
 
+- `cron forecast` reads one snapshot of `cron.json` and matches each upcoming minute over 24 hours or seven days. It reports simultaneous starts with local timestamps and UTC offsets. Invalid stored schedules fail the forecast.
 - Reloads `cron.json` every minute and evaluates each expression in the server's local time zone. An invalid stored expression is skipped with a warning.
 - A minute is evaluated at most once, even when the clock is set back. Minutes that pass while the host is suspended are skipped.
 - Each job targets one session: its `session_id`, or `cron-{job_id}` when it has none. The job sends its prompt to a running session, and otherwise starts the session with the prompt as the initial prompt.
@@ -135,6 +138,6 @@ The agent layer encapsulates Claude and Codex runtime behavior behind the shared
 1. `cagent server start-server` loads `config.toml`, acquires `server-pid`, and starts the HTTP supervisor, the cron scheduler, and the Telegram responder if configured.
 2. CLI (`create-session`), Telegram (`handle_message` / `/new`), or the cron scheduler selects or generates a validated `session_id` and target `cwd`.
 3. `src/session/` creates the `0700` session directory, the prompt FIFO, and the output log, and posts `session run-session` to `/spawn`.
-4. The spawned worker records `pid`, `cwd`, and `start_ticks` in `meta.json` and launches `claude` or `codex`.
+4. The spawned worker records `pid`, `cwd`, and `start_ticks` in `meta.json` and launches the selected agent.
 5. Clients write JSON-framed prompts to `message_send.fifo` using `O_NONBLOCK` (`ENXIO` maps to exit code `254` when no worker is listening).
 6. The worker appends session messages to `output.jsonl` and removes its session directory upon exit.
