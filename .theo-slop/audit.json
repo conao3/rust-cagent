@@ -1,0 +1,83 @@
+{
+  "base": "43fbdba400eba377462c9bf22575530dcb3adea9",
+  "stage": 1,
+  "findings": [
+    {
+      "id": "F01",
+      "category": "bug",
+      "impact": "high",
+      "title": "Concurrent cron writes lose acknowledged changes",
+      "locations": [
+        "src/cron/storage.rs:76-88",
+        "src/cron/storage.rs:103-111",
+        "src/state_file.rs:9-17"
+      ],
+      "evidence": "In a fresh XDG config directory, 32 concurrent create-cron-job processes with schedule \"* * * * *\" and prompt test returned 32 unique IDs and exit 0. list-cron-jobs then contained only 12 jobs. Each writer loads an independent snapshot. Atomic rename commits a complete file but does not serialize the read, modification and save.",
+      "disproof_test": "Start two writers against the same snapshot. After both succeed, check that both IDs remain. Repeat with add and remove. A shared writer lock must cover the load through persist."
+    },
+    {
+      "id": "F02",
+      "category": "bug",
+      "impact": "high",
+      "title": "Relative session cwd changes meaning across spawn",
+      "locations": [
+        "src/cli/mod.rs:203-215",
+        "src/cli/mod.rs:506-514",
+        "src/session/mod.rs:56-57",
+        "src/cli/mod.rs:426-434",
+        "src/server.rs:365-366",
+        "src/cli/mod.rs:532"
+      ],
+      "evidence": "Start the server in a temporary root. From root/client with client/sub present and root/sub absent, session create-session --agent codex --agent-command /bin/true --cwd sub --dry-run succeeds. The real request exits 255 and fails at server directory validation. The client forwards the relative string. Even with matching initial directories, the worker receives sub again after the server changes its cwd.",
+      "disproof_test": "Use a fake agent and different client and server directories. Verify that relative and absolute forms both launch in client/sub. Compare the absolute conversion for cron at src/cli/mod.rs:666."
+    },
+    {
+      "id": "F03",
+      "category": "test_oracle",
+      "impact": "medium",
+      "title": "Linux reaping assertion accepts an unreaped zombie",
+      "locations": [
+        "src/server.rs:535-568",
+        "src/session/process.rs:43-53"
+      ],
+      "evidence": "A native harness using the original process module and a child running /bin/true observed state Z and is_pid_alive=false before wait, then no proc entry after wait. The test waits for !is_pid_alive(pid) to prove reaping. The Linux implementation returns false for state Z while the process still has a proc entry. A live child is detected, but the zombie regression named in the assertion is invisible.",
+      "disproof_test": "In an isolated harness, hold an exited child before wait and confirm the liveness predicate already returns false. Check proc entry disappearance for that identity or observe wait completion. Retain the spawn checks."
+    },
+    {
+      "id": "F04",
+      "category": "test_wait",
+      "impact": "medium",
+      "title": "Late attachment relies on a fixed 500 ms delay",
+      "locations": [
+        "tests/server.rs:96-112",
+        "tests/server.rs:193-204",
+        "src/session/output.rs:116-123"
+      ],
+      "evidence": "Attached::new returns after spawn without observing the seek to EOF. The parent sleeps 500 ms on every run. A delayed child can still seek after the new prompt and skip it. This is a test driver wait outside any victim process.",
+      "disproof_test": "Delay child startup beyond the sleep. Synchronize on completion of the seek via a test hook or test the positioned tail directly. Preserve the assertion that history is skipped. Simply deleting the wait introduces a race."
+    },
+    {
+      "id": "F05",
+      "category": "redundancy",
+      "impact": "low",
+      "title": "Cron deletion reads and decodes the store twice",
+      "locations": [
+        "src/cli/mod.rs:691-699",
+        "src/cron/storage.rs:103-115"
+      ],
+      "evidence": "The CLI calls list to check existence before remove loads the same file again. If another deleter wins between reads, the second lookup maps absence to internal failure. Keep the intended missing-target exit code.",
+      "disproof_test": "Trace reads of cron.json on successful deletion. Have the mutation return a typed missing outcome and check that deletion of an absent ID exits 254 while I/O errors still exit 255."
+    },
+    {
+      "id": "F06",
+      "category": "redundancy",
+      "impact": "low",
+      "title": "Separator check is subsumed by the hyphen check",
+      "locations": [
+        "src/cli/grammar.rs:69-78"
+      ],
+      "evidence": "In can_consume_next_value, next == \"--\" with !allow_hyphen returns false. The next guard returns the same value for every string starting with a hyphen under the identical condition.",
+      "disproof_test": "Compare both forms on --, --debug, -, and ordinary values with both allow_hyphen settings. Keep the outer command scanners and their own separator checks intact."
+    }
+  ]
+}

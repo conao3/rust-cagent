@@ -1,0 +1,343 @@
+cagent at 43fbdba400eba377462c9bf22575530dcb3adea9
+Binary only. No exported Rust library target.
+
+Exit codes
+0 success, 252 invalid input, 254 target unavailable, 255 internal or I/O error.
+Options accept file:// values, including file:///dev/stdin once per invocation.
+Leaf operations also accept trailing help. Session IDs are nonblank names
+of at most 255 bytes excluding dot, dot-dot, slashes, backslashes and controls.
+
+Default JSON responses (question mark denotes nullable)
+create-session {SessionId, Agent}
+create-session --dry-run {DryRun, SessionId?, Agent, InitialPromptProvided}
+list-sessions {Sessions: [{SessionId, Pid, Cwd}]}
+inspect-session {SessionId, Status, Pid?, Cwd?}
+  Status = Running | Stale | MissingMetadata | InvalidMetadata
+kill-session {SessionId, Pid}
+prune-sessions {Sessions: [{SessionId, Pid?, Action}]}
+  Action = Killed | RemovedStale | RemovedWithoutMeta | RemovedWithInvalidMeta
+send-prompt {SessionId}
+attach-session streams output.jsonl, forwarding stdin as prompts.
+  Messages include user and assistant with message.content blocks
+  (text, thinking, tool_use), queue_operation, progress, system, file_history_snapshot.
+run-session and start-server run in the foreground.
+create-cron-job {CronJob: Job}
+list-cron-jobs {CronJobs: [Job]}
+  Job = {JobId, CronExpression, Prompt, Agent?, SessionId, Cwd?}
+delete-cron-job {JobId}
+forecast {HorizonHours, PeakConcurrency, ContentionMinutes,
+          Windows: [{Time, Count, Contention, JobIds}]}
+
+Local interfaces
+State directory server.sock HTTP GET /health returns ok.
+POST /spawn takes {argv: string[], session_root?: path} for session run-session
+and replies with {ok, pid, error}. Session message_send.fifo uses JSON lines
+with a prompt string. CAGENT_SESSION_DIR overrides XDG_RUNTIME_DIR/cagent/session
+and the state fallback. XDG_CONFIG_HOME and XDG_STATE_HOME select base paths.
+config.toml keys include agent, claude_command, claude_config_dir, codex_command,
+acp_command, telegram, quota_gate and relaykit.
+Telegram accepts /new and prompts. Telegram settings include token, working_dir,
+allowed_user_ids, allowed_chat_ids. Quota settings include low_priority_job_ids,
+threshold_percent, binary and snapshot. Relay routes have platform, chat_id,
+thread_id, allowed_sender_ids and session_id.
+relay-event reads a single JSON line up to 1 MiB with version 1, platform
+(discord, slack, telegram), update_type, chat {id, thread_id?},
+sender? {id, is_bot}, message {id, text?}. Reply is {messages: [{text,
+reply_to_message_id}]}, possibly empty.
+
+Native help snapshot
+
+$ cagent --help
+Local session manager for Claude, Codex and ACP with CLI and Telegram interfaces
+
+Usage: cagent [OPTIONS] <COMMAND>
+
+Commands:
+  server    Run the supervisor that spawns session workers, runs cron jobs, and answers Telegram
+  session   Create, list, attach to, prompt, and kill Claude, Codex and ACP sessions
+  cron-job  Store, list, and delete the cron jobs that the server runs [alias: cron]
+  help      Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help     Print help
+  -V, --version  Print version
+
+Global Options:
+      --output <OUTPUT>  Output format [default: json] [possible values: json, text, table]
+      --debug            Print debug logs to stderr
+
+$ cagent server --help
+Run the supervisor that spawns session workers, runs cron jobs, and answers Telegram
+
+Usage: cagent server [OPTIONS] <COMMAND>
+
+Commands:
+  relay-event   Handle one RelayKit v1 event on stdin and write a JSON reply
+  start-server  Run the server in the foreground (Unix socket API, cron scheduler, and Telegram bot if configured) until interrupted
+  help          Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help
+
+Global Options:
+      --output <OUTPUT>  Output format [default: json] [possible values: json, text, table]
+      --debug            Print debug logs to stderr
+
+$ cagent server relay-event --help
+Handle one RelayKit v1 event on stdin and write a JSON reply
+
+Usage: cagent server relay-event [OPTIONS]
+
+Options:
+  -h, --help  Print help
+
+Global Options:
+      --output <OUTPUT>  Output format [default: json] [possible values: json, text, table]
+      --debug            Print debug logs to stderr
+
+$ cagent server start-server --help
+Run the server in the foreground (Unix socket API, cron scheduler, and Telegram bot if configured) until interrupted
+
+Usage: cagent server start-server [OPTIONS]
+
+Options:
+  -h, --help  Print help
+
+Global Options:
+      --output <OUTPUT>  Output format [default: json] [possible values: json, text, table]
+      --debug            Print debug logs to stderr
+
+$ cagent session --help
+Create, list, attach to, prompt, and kill Claude, Codex and ACP sessions
+
+Usage: cagent session [OPTIONS] <COMMAND>
+
+Commands:
+  create-session   Ask the running server to spawn a session worker and print its session ID
+  run-session      Run a session worker in the foreground (the server spawns this; it rarely needs to be run by hand)
+  list-sessions    List the live sessions without changing any session
+  inspect-session  Report local session state without starting, stopping, or cleaning up a session
+  prune-sessions   Kill every session and remove all session directories, or only remove those of dead ones
+  kill-session     Kill one session
+  attach-session   Stream the session's messages as JSON lines and forward standard input to the session
+  send-prompt      Send one prompt to the session
+  help             Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help
+
+Global Options:
+      --output <OUTPUT>  Output format [default: json] [possible values: json, text, table]
+      --debug            Print debug logs to stderr
+
+$ cagent session create-session --help
+Ask the running server to spawn a session worker and print its session ID
+
+Usage: cagent session create-session [OPTIONS] --agent <AGENT>
+
+Options:
+      --agent <AGENT>
+          Agent that runs in the session [possible values: claude, codex, acp]
+      --agent-command <AGENT_COMMAND>
+          Command that starts the agent (defaults to the agent name)
+      --claude-config-dir <CLAUDE_CONFIG_DIR>
+          CLAUDE_CONFIG_DIR of the Claude session (claude only)
+      --initial-prompt <INITIAL_PROMPT>
+          Prompt sent when the session starts
+      --cwd <CWD>
+          Working directory of the session (defaults to current directory)
+      --session-id <SESSION_ID>
+          Session ID to use (a random 8-digit hex ID when omitted)
+      --dry-run
+          Validate the request without starting a session
+  -h, --help
+          Print help
+
+Global Options:
+      --output <OUTPUT>  Output format [default: json] [possible values: json, text, table]
+      --debug            Print debug logs to stderr
+
+$ cagent session run-session --help
+Run a session worker in the foreground (the server spawns this; it rarely needs to be run by hand)
+
+Usage: cagent session run-session [OPTIONS] --agent <AGENT> --session-id <SESSION_ID>
+
+Options:
+      --agent <AGENT>
+          Agent that runs in the session [possible values: claude, codex, acp]
+      --agent-command <AGENT_COMMAND>
+          Command that starts the agent (defaults to the agent name)
+      --claude-config-dir <CLAUDE_CONFIG_DIR>
+          CLAUDE_CONFIG_DIR of the Claude session (claude only)
+      --initial-prompt <INITIAL_PROMPT>
+          Prompt sent when the session starts
+      --cwd <CWD>
+          Working directory of the session (defaults to current directory)
+      --session-id <SESSION_ID>
+          Session ID whose directory and FIFOs the worker uses
+  -h, --help
+          Print help
+
+Global Options:
+      --output <OUTPUT>  Output format [default: json] [possible values: json, text, table]
+      --debug            Print debug logs to stderr
+
+$ cagent session list-sessions --help
+List the live sessions without changing any session
+
+Usage: cagent session list-sessions [OPTIONS]
+
+Options:
+  -h, --help  Print help
+
+Global Options:
+      --output <OUTPUT>  Output format [default: json] [possible values: json, text, table]
+      --debug            Print debug logs to stderr
+
+$ cagent session inspect-session --help
+Report local session state without starting, stopping, or cleaning up a session
+
+Usage: cagent session inspect-session [OPTIONS] --session-id <SESSION_ID>
+
+Options:
+      --session-id <SESSION_ID>  Session ID
+  -h, --help                     Print help
+
+Global Options:
+      --output <OUTPUT>  Output format [default: json] [possible values: json, text, table]
+      --debug            Print debug logs to stderr
+
+$ cagent session prune-sessions --help
+Kill every session and remove all session directories, or only remove those of dead ones
+
+Usage: cagent session prune-sessions [OPTIONS]
+
+Options:
+      --stale-only  Keep live sessions and remove only the directories of sessions whose process has exited
+  -h, --help        Print help
+
+Global Options:
+      --output <OUTPUT>  Output format [default: json] [possible values: json, text, table]
+      --debug            Print debug logs to stderr
+
+$ cagent session kill-session --help
+Kill one session
+
+Usage: cagent session kill-session [OPTIONS] --session-id <SESSION_ID>
+
+Options:
+      --session-id <SESSION_ID>  Session ID
+  -h, --help                     Print help
+
+Global Options:
+      --output <OUTPUT>  Output format [default: json] [possible values: json, text, table]
+      --debug            Print debug logs to stderr
+
+$ cagent session attach-session --help
+Stream the session's messages as JSON lines and forward standard input to the session
+
+Usage: cagent session attach-session [OPTIONS] --session-id <SESSION_ID>
+
+Options:
+      --session-id <SESSION_ID>  Session ID
+      --from-end                 Skip the output recorded before attaching
+  -h, --help                     Print help
+
+Global Options:
+      --output <OUTPUT>  Output format [default: json] [possible values: json, text, table]
+      --debug            Print debug logs to stderr
+
+$ cagent session send-prompt --help
+Send one prompt to the session
+
+Usage: cagent session send-prompt [OPTIONS] --session-id <SESSION_ID> --prompt <PROMPT>
+
+Options:
+      --session-id <SESSION_ID>  Session ID
+      --prompt <PROMPT>          Prompt text (file:///dev/stdin reads standard input)
+  -h, --help                     Print help
+
+Global Options:
+      --output <OUTPUT>  Output format [default: json] [possible values: json, text, table]
+      --debug            Print debug logs to stderr
+
+$ cagent cron-job --help
+Store, list, and delete the cron jobs that the server runs
+
+Usage: cagent cron-job [OPTIONS] <COMMAND>
+
+Commands:
+  forecast         Show upcoming local firing times and simultaneous jobs without running them
+  create-cron-job  Store a cron job definition
+  list-cron-jobs   List the stored cron job definitions
+  delete-cron-job  Delete a stored cron job definition
+  help             Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help
+
+Global Options:
+      --output <OUTPUT>  Output format [default: json] [possible values: json, text, table]
+      --debug            Print debug logs to stderr
+
+$ cagent cron-job forecast --help
+Show upcoming local firing times and simultaneous jobs without running them
+
+Usage: cagent cron-job forecast [OPTIONS]
+
+Options:
+      --horizon <HORIZON>                  [default: 24h] [possible values: 24h, 7d]
+      --cron-expression <CRON_EXPRESSION>  Include a proposed schedule without saving it
+  -h, --help                               Print help
+
+Global Options:
+      --output <OUTPUT>  Output format [default: json] [possible values: json, text, table]
+      --debug            Print debug logs to stderr
+
+$ cagent cron-job create-cron-job --help
+Store a cron job definition
+
+Usage: cagent cron-job create-cron-job [OPTIONS] --cron-expression <CRON_EXPRESSION> --prompt <PROMPT>
+
+Options:
+      --cron-expression <CRON_EXPRESSION>
+          Schedule as `minute hour day-of-month month day-of-week` in the server's local time
+      --prompt <PROMPT>
+          Prompt to send on schedule
+      --agent <AGENT>
+          Agent that runs the session (defaults to `agent` in config.toml) [possible values: claude, codex, acp]
+      --session-id <SESSION_ID>
+          Session that receives the prompt, started when it is not running (defaults to `cron-<job ID>`)
+      --cwd <CWD>
+          Working directory of a session that the job starts (defaults to current directory)
+  -h, --help
+          Print help
+
+Global Options:
+      --output <OUTPUT>  Output format [default: json] [possible values: json, text, table]
+      --debug            Print debug logs to stderr
+
+$ cagent cron-job list-cron-jobs --help
+List the stored cron job definitions
+
+Usage: cagent cron-job list-cron-jobs [OPTIONS]
+
+Options:
+  -h, --help  Print help
+
+Global Options:
+      --output <OUTPUT>  Output format [default: json] [possible values: json, text, table]
+      --debug            Print debug logs to stderr
+
+$ cagent cron-job delete-cron-job --help
+Delete a stored cron job definition
+
+Usage: cagent cron-job delete-cron-job [OPTIONS] --job-id <JOB_ID>
+
+Options:
+      --job-id <JOB_ID>  Cron job ID
+  -h, --help             Print help
+
+Global Options:
+      --output <OUTPUT>  Output format [default: json] [possible values: json, text, table]
+      --debug            Print debug logs to stderr

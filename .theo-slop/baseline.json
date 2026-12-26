@@ -1,0 +1,246 @@
+{
+  "base": "43fbdba400eba377462c9bf22575530dcb3adea9",
+  "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+  "platform": "Linux x86_64",
+  "command": "cargo test --locked --all-features",
+  "setup": "Precompiled with --no-run. Monotonic elapsed time includes Cargo and all test processes. Default test parallelism.",
+  "suite_order": [
+    "unit",
+    "server",
+    "session_cli"
+  ],
+  "runs": [
+    {
+      "run": 1,
+      "wall_ns": 2128285388,
+      "exit": 0,
+      "suites": [
+        {
+          "passed": 100,
+          "failed": 0,
+          "ignored": 0
+        },
+        {
+          "passed": 4,
+          "failed": 0,
+          "ignored": 0
+        },
+        {
+          "passed": 9,
+          "failed": 0,
+          "ignored": 0
+        }
+      ],
+      "failures": []
+    },
+    {
+      "run": 2,
+      "wall_ns": 2128546477,
+      "exit": 0,
+      "suites": [
+        {
+          "passed": 100,
+          "failed": 0,
+          "ignored": 0
+        },
+        {
+          "passed": 4,
+          "failed": 0,
+          "ignored": 0
+        },
+        {
+          "passed": 9,
+          "failed": 0,
+          "ignored": 0
+        }
+      ],
+      "failures": []
+    },
+    {
+      "run": 3,
+      "wall_ns": 2220321027,
+      "exit": 0,
+      "suites": [
+        {
+          "passed": 100,
+          "failed": 0,
+          "ignored": 0
+        },
+        {
+          "passed": 4,
+          "failed": 0,
+          "ignored": 0
+        },
+        {
+          "passed": 9,
+          "failed": 0,
+          "ignored": 0
+        }
+      ],
+      "failures": []
+    },
+    {
+      "run": 4,
+      "wall_ns": 2016871180,
+      "exit": 0,
+      "suites": [
+        {
+          "passed": 100,
+          "failed": 0,
+          "ignored": 0
+        },
+        {
+          "passed": 4,
+          "failed": 0,
+          "ignored": 0
+        },
+        {
+          "passed": 9,
+          "failed": 0,
+          "ignored": 0
+        }
+      ],
+      "failures": []
+    },
+    {
+      "run": 5,
+      "wall_ns": 2111379427,
+      "exit": 0,
+      "suites": [
+        {
+          "passed": 100,
+          "failed": 0,
+          "ignored": 0
+        },
+        {
+          "passed": 4,
+          "failed": 0,
+          "ignored": 0
+        },
+        {
+          "passed": 9,
+          "failed": 0,
+          "ignored": 0
+        }
+      ],
+      "failures": []
+    },
+    {
+      "run": 6,
+      "wall_ns": 1915586968,
+      "exit": 0,
+      "suites": [
+        {
+          "passed": 100,
+          "failed": 0,
+          "ignored": 0
+        },
+        {
+          "passed": 4,
+          "failed": 0,
+          "ignored": 0
+        },
+        {
+          "passed": 9,
+          "failed": 0,
+          "ignored": 0
+        }
+      ],
+      "failures": []
+    },
+    {
+      "run": 7,
+      "wall_ns": 2134835434,
+      "exit": 0,
+      "suites": [
+        {
+          "passed": 100,
+          "failed": 0,
+          "ignored": 0
+        },
+        {
+          "passed": 4,
+          "failed": 0,
+          "ignored": 0
+        },
+        {
+          "passed": 9,
+          "failed": 0,
+          "ignored": 0
+        }
+      ],
+      "failures": []
+    },
+    {
+      "run": 8,
+      "wall_ns": 2110282919,
+      "exit": 0,
+      "suites": [
+        {
+          "passed": 100,
+          "failed": 0,
+          "ignored": 0
+        },
+        {
+          "passed": 4,
+          "failed": 0,
+          "ignored": 0
+        },
+        {
+          "passed": 9,
+          "failed": 0,
+          "ignored": 0
+        }
+      ],
+      "failures": []
+    },
+    {
+      "run": 9,
+      "wall_ns": 2095777694,
+      "exit": 0,
+      "suites": [
+        {
+          "passed": 100,
+          "failed": 0,
+          "ignored": 0
+        },
+        {
+          "passed": 4,
+          "failed": 0,
+          "ignored": 0
+        },
+        {
+          "passed": 9,
+          "failed": 0,
+          "ignored": 0
+        }
+      ],
+      "failures": []
+    },
+    {
+      "run": 10,
+      "wall_ns": 2246834293,
+      "exit": 0,
+      "suites": [
+        {
+          "passed": 100,
+          "failed": 0,
+          "ignored": 0
+        },
+        {
+          "passed": 4,
+          "failed": 0,
+          "ignored": 0
+        },
+        {
+          "passed": 9,
+          "failed": 0,
+          "ignored": 0
+        }
+      ],
+      "failures": []
+    }
+  ],
+  "median_ns": 2119832407.5,
+  "flakes": []
+}
