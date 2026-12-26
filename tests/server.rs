@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 
 const FAKE_CODEX: &str = r#"#!/bin/sh
+pwd -P > "$HOME/agent.cwd"
 id=2
 while IFS= read -r line; do
   case "$line" in
@@ -97,7 +98,11 @@ impl Attached {
         let mut child = cagent(root)
             .args(["session", "attach-session", "--session-id", "e2e"])
             .args(extra)
-            .stdin(Stdio::null())
+            .stdin(if extra.contains(&"--from-end") {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
             .stdout(Stdio::piped())
             .spawn()
             .expect("attach");
@@ -136,6 +141,45 @@ fn fake_codex(root: &Path) -> std::path::PathBuf {
     assert!(written.success());
 
     codex
+}
+
+#[test]
+fn create_session_resolves_cwd_in_the_client() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path();
+    let codex = fake_codex(root);
+    let _server = Server::start(root);
+    let work = root.join("work");
+    fs::create_dir(&work).unwrap();
+    let recorded = root.join("agent.cwd");
+    for (id, cwd) in [
+        ("relative", Path::new("work")),
+        ("absolute", work.as_path()),
+    ] {
+        let mut create = cagent(root);
+        create
+            .current_dir(root)
+            .args([
+                "session",
+                "create-session",
+                "--agent",
+                "codex",
+                "--session-id",
+                id,
+                "--agent-command",
+            ])
+            .arg(&codex)
+            .arg("--cwd")
+            .arg(cwd);
+        json_output(create.output().unwrap());
+        wait_for("agent cwd", || {
+            fs::read_to_string(&recorded)
+                .is_ok_and(|dir| Path::new(dir.trim_end()) == work.canonicalize().unwrap())
+        });
+        fs::remove_file(&recorded).unwrap();
+        let dry = json_output(create.arg("--dry-run").output().unwrap());
+        assert_eq!(dry["DryRun"], true);
+    }
 }
 
 #[test]
@@ -191,14 +235,8 @@ fn server_without_telegram_runs_sessions_over_a_private_socket() {
         assert_eq!(subscriber.next_text(), "reply-3");
     }
     let mut late = Attached::new(root, &["--from-end"]);
-    std::thread::sleep(Duration::from_millis(500));
-    json_output(
-        cagent(root)
-            .args(["session", "send-prompt", "--session-id", "e2e"])
-            .args(["--prompt", "again"])
-            .output()
-            .unwrap(),
-    );
+    // The late subscriber seeks to the end before forwarding stdin.
+    writeln!(late.child.stdin.take().unwrap(), "again").unwrap();
     for subscriber in attached.iter().chain([&late]) {
         assert_eq!(subscriber.next_text(), "again");
         assert_eq!(subscriber.next_text(), "reply-4");

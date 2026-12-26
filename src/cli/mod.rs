@@ -503,7 +503,8 @@ async fn run() -> Result<()> {
                 if let Some(id) = &args.session_id {
                     validate_session_id(id)?;
                 }
-                let cwd = args.agent.resolve_cwd()?;
+                let cwd = std::path::absolute(args.agent.resolve_cwd()?)
+                    .map_err(|error| other(error.to_string()))?;
                 require_server()?;
                 let agent = &args.agent;
                 let opts = SpawnSessionOptions {
@@ -689,14 +690,13 @@ async fn run() -> Result<()> {
                 ("list-cron-jobs", to_value(&CronJobsOutput { cron_jobs })?)
             }
             CronJobCommand::Delete(args) => {
-                let exists = crate::cron::storage::list()
-                    .map_err(failed)?
-                    .iter()
-                    .any(|job| job.id == args.job_id);
-                if !exists {
-                    return Err(target(format!("cron job not found: {}", args.job_id)));
-                }
-                crate::cron::storage::remove(&args.job_id).map_err(failed)?;
+                crate::cron::storage::remove(&args.job_id).map_err(|error| {
+                    if error.is::<crate::cron::storage::JobNotFound>() {
+                        target(format!("cron job not found: {}", args.job_id))
+                    } else {
+                        failed(error)
+                    }
+                })?;
                 (
                     "delete-cron-job",
                     to_value(&DeleteCronJobOutput {

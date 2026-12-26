@@ -3,7 +3,22 @@ const TELEGRAM_LIMIT: usize = 4096;
 /// `proofs/Cagent/Split.lean` models this function and proves that the chunks are non-empty, fit
 /// into the limit, and add up to the text.
 pub fn split_for_telegram(text: &str) -> Vec<&str> {
-    split_with_limit(text, TELEGRAM_LIMIT)
+    if text.len() <= TELEGRAM_LIMIT || !text.is_ascii() {
+        return split_with_limit(text, TELEGRAM_LIMIT);
+    }
+
+    // Each ASCII byte consumes exactly one UTF-16 unit.
+    let mut remaining = text;
+    let mut chunks = Vec::new();
+    while remaining.len() > TELEGRAM_LIMIT {
+        let end = remaining[..TELEGRAM_LIMIT]
+            .rfind('\n')
+            .map_or(TELEGRAM_LIMIT, |newline| newline + 1);
+        chunks.push(&remaining[..end]);
+        remaining = &remaining[end..];
+    }
+    chunks.push(remaining);
+    chunks
 }
 
 /// The limit must be at least 2, the largest UTF-16 width of a character.
@@ -63,6 +78,20 @@ mod tests {
         let text = format!("header\n{}", "x".repeat(4096));
         assert_eq!(split_for_telegram(&text), ["header\n", &text[7..]]);
         assert!(split_for_telegram("").is_empty());
+    }
+
+    #[test]
+    fn large_ascii_matches_the_utf16_splitter() {
+        for text in [
+            "x".repeat(TELEGRAM_LIMIT * 2),
+            "x".repeat(TELEGRAM_LIMIT + 1),
+            ("x".repeat(119) + "\n").repeat(100),
+        ] {
+            assert_eq!(
+                split_for_telegram(&text),
+                split_with_limit(&text, TELEGRAM_LIMIT)
+            );
+        }
     }
 
     #[test]

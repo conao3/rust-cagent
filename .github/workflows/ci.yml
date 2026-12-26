@@ -82,7 +82,6 @@ jobs:
             ${{ runner.os }}-${{ matrix.toolchain }}-${{ hashFiles('rust-toolchain.toml') }}-cargo-test-
             ${{ runner.os }}-${{ matrix.toolchain }}-${{ hashFiles('rust-toolchain.toml') }}-cargo-
             ${{ runner.os }}-cargo-
-      - run: cargo check --all-features
       - run: cargo test --all-features
 
   nix:

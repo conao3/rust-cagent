@@ -1,5 +1,6 @@
 use std::fs;
 use std::io::ErrorKind;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use rand::RngExt;
@@ -59,6 +60,21 @@ fn load_at(path: &Path) -> anyhow::Result<CronStore> {
     }
 }
 
+// Persist replaces cron.json, so writers must lock a separate, stable inode.
+fn lock_writer(path: &Path) -> anyhow::Result<fs::File> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let lock = fs::File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .mode(0o600)
+        .open(path.with_added_extension("lock"))?;
+    lock.lock()?;
+    Ok(lock)
+}
+
 fn save_at(path: &Path, store: &CronStore) -> anyhow::Result<()> {
     crate::state_file::write_json(path, store)
 }
@@ -74,6 +90,7 @@ fn generate_id(store: &CronStore) -> String {
 }
 
 pub fn add_at(path: &Path, new: NewCronJob) -> anyhow::Result<CronJob> {
+    let _lock = lock_writer(path)?;
     let mut store = load_at(path)?;
     let job = CronJob {
         id: generate_id(&store),
@@ -100,12 +117,24 @@ pub fn list() -> anyhow::Result<Vec<CronJob>> {
     list_at(&storage_path()?)
 }
 
+#[derive(Debug)]
+pub(crate) struct JobNotFound(String);
+
+impl std::fmt::Display for JobNotFound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "job not found: {}", self.0)
+    }
+}
+
+impl std::error::Error for JobNotFound {}
+
 pub fn remove_at(path: &Path, job_id: &str) -> anyhow::Result<()> {
+    let _lock = lock_writer(path)?;
     let mut store = load_at(path)?;
     let len_before = store.jobs.len();
     store.jobs.retain(|j| j.id != job_id);
     if store.jobs.len() == len_before {
-        anyhow::bail!("job not found: {}", job_id);
+        anyhow::bail!(JobNotFound(job_id.to_owned()));
     }
     save_at(path, &store)?;
     Ok(())
@@ -143,6 +172,34 @@ mod tests {
         remove_at(&path, &job.id).expect("remove");
         let jobs = list_at(&path).expect("list after remove");
         assert!(jobs.is_empty());
+    }
+
+    #[test]
+    fn concurrent_writers_preserve_each_change() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = &tmp.path().join("cagent/cron.json");
+        let old = add_at(path, new_job()).unwrap();
+        let start = std::sync::Barrier::new(5);
+        let mut added = std::thread::scope(|scope| {
+            let writers: Vec<_> = (0..4)
+                .map(|_| {
+                    scope.spawn(|| {
+                        start.wait();
+                        add_at(path, new_job()).unwrap()
+                    })
+                })
+                .collect();
+            start.wait();
+            remove_at(path, &old.id).unwrap();
+            writers
+                .into_iter()
+                .map(|w| w.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        let mut stored = list_at(path).unwrap();
+        stored.sort_by_key(|job| job.id.clone());
+        added.sort_by_key(|job| job.id.clone());
+        assert_eq!(stored, added);
     }
 
     #[test]

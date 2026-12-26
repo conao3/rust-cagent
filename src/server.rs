@@ -558,11 +558,20 @@ mod tests {
         let pid = resp.pid.expect("spawned pid");
 
         let deadline = Instant::now() + Duration::from_secs(2);
-        while Instant::now() < deadline && is_pid_alive(pid) {
+        // Linux still exposes a zombie in /proc until its parent reaps it.
+        #[cfg(target_os = "linux")]
+        let present = || {
+            std::path::Path::new(&format!("/proc/{pid}"))
+                .try_exists()
+                .unwrap()
+        };
+        #[cfg(not(target_os = "linux"))]
+        let present = || is_pid_alive(pid);
+        while Instant::now() < deadline && present() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert!(
-            !is_pid_alive(pid),
+            !present(),
             "spawned child must be reaped without leaving a zombie"
         );
     }

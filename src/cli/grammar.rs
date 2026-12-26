@@ -67,9 +67,6 @@ fn value_range(arg: &Arg) -> ValueRange {
 
 fn can_consume_next_value(arg: &Arg, range: ValueRange, next: &str) -> bool {
     let allow_hyphen = arg.is_allow_hyphen_values_set();
-    if next == "--" && !allow_hyphen {
-        return false;
-    }
     if next.starts_with('-') && !allow_hyphen {
         return false;
     }

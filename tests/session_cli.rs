@@ -245,10 +245,19 @@ fn cron_job_crud_output_formats_and_corrupt_file_protection() {
     assert!(populated_text.status.success());
     assert!(String::from_utf8_lossy(&populated_text.stdout).contains(&job_id));
 
-    let deleted = output_json(invoke(
-        path,
-        &["cron-job", "delete-cron-job", "--job-id", &job_id],
-    ));
+    let start = std::sync::Barrier::new(2);
+    let delete = || {
+        start.wait();
+        invoke(path, &["cron-job", "delete-cron-job", "--job-id", &job_id])
+    };
+    let mut results = std::thread::scope(|scope| {
+        let other = scope.spawn(delete);
+        [delete(), other.join().unwrap()]
+    });
+    results.sort_by_key(|out| out.status.code());
+    let [success, missing] = results;
+    assert_eq!(missing.status.code(), Some(254));
+    let deleted = output_json(success);
     assert_eq!(deleted, json!({ "JobId": job_id }));
     assert_eq!(
         invoke(
@@ -262,6 +271,8 @@ fn cron_job_crud_output_formats_and_corrupt_file_protection() {
 
     let cron_path = path.join("config/cagent/cron.json");
     fs::write(&cron_path, b"{truncated").unwrap();
+    let corrupt_delete = invoke(path, &["cron-job", "delete-cron-job", "--job-id", &job_id]);
+    assert_eq!(corrupt_delete.status.code(), Some(255));
     let corrupt_out = invoke(path, &["cron-job", "list-cron-jobs"]);
     assert_eq!(corrupt_out.status.code(), Some(255));
     assert_eq!(fs::read(&cron_path).unwrap(), b"{truncated");
