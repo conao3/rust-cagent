@@ -466,7 +466,7 @@ pub async fn run_server() -> anyhow::Result<()> {
         result = run_telegram(config.telegram, config.agents.clone()) => {
             result.map_err(|e| anyhow::anyhow!("telegram bot failed: {e}"))
         }
-        result = crate::cron::scheduler::run(config.agents) => {
+        result = crate::cron::scheduler::run(config.agents, config.quota_gate) => {
             result.map_err(|e| anyhow::anyhow!("cron scheduler failed: {e}"))
         }
     };

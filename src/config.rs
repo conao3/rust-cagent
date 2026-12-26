@@ -55,6 +55,8 @@ impl AgentDefaults {
 
 #[derive(Default)]
 pub struct Config {
+    pub relaykit: Vec<crate::relaykit::Route>,
+    pub quota_gate: Option<crate::cron::quota::Gate>,
     pub agents: AgentDefaults,
     /// `None` runs the server without the Telegram responder.
     pub telegram: Option<TelegramConfig>,
@@ -62,6 +64,9 @@ pub struct Config {
 
 #[derive(Deserialize)]
 struct RawConfig {
+    #[serde(default)]
+    relaykit: Vec<crate::relaykit::Route>,
+    quota_gate: Option<crate::cron::quota::Gate>,
     agent: Option<SessionAgent>,
     claude_command: Option<String>,
     claude_config_dir: Option<PathBuf>,
@@ -144,6 +149,10 @@ pub fn load_from(path: &Path) -> anyhow::Result<Config> {
     if let Some(telegram) = &raw.telegram {
         telegram.validate()?;
     }
+    crate::relaykit::validate(&raw.relaykit)?;
+    if let Some(gate) = &raw.quota_gate {
+        gate.validate()?;
+    }
     let defaults = AgentDefaults::default();
     let agents = AgentDefaults {
         agent: raw.agent.unwrap_or(defaults.agent),
@@ -156,6 +165,8 @@ pub fn load_from(path: &Path) -> anyhow::Result<Config> {
     };
     tracing::info!("config loaded: agent={}", agents.agent.as_str());
     Ok(Config {
+        relaykit: raw.relaykit,
+        quota_gate: raw.quota_gate,
         agents,
         telegram: raw.telegram,
     })

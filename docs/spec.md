@@ -26,6 +26,7 @@ Layer dependencies remain one-way across runtime boundaries:
 | `src/agent/acp.rs` | `agent` layer (ACP) | ACP v1 stdio session, text streaming and cancellation |
 | `src/agent/codex/` | `agent` layer (Codex) | JSON-RPC 2.0 `codex app-server` client with notification buffering and request timeouts (`client.rs`, `protocol.rs`) and turn execution loop (`run.rs`) |
 | `src/telegram/` | `communication` layer | Sender and chat allowlist (`access.rs`), deterministic `<chat_id>:<topic_id>` mapping (`mapping.rs`), `/new` session reset, stale-session auto-respawn, output chunking and rate-limit retry (`format.rs`, `bot.rs`) |
+| `src/relaykit.rs` | Communication | RelayKit v1 command backend for Telegram, Discord and Slack envelopes |
 | `src/cron/` | Scheduler | Atomic CRUD storage for cron jobs in `cron.json` (`storage.rs`), five-field expression parser and matcher (`expression.rs`), and per-minute dispatch to sessions (`scheduler.rs`) |
 | `src/config.rs` | Configuration | `config.toml` loader without secret leakage, shared by the Telegram responder and the scheduler |
 | `src/state_dir.rs` | Path lookup | State directory resolution from `XDG_STATE_HOME` and `HOME` |
@@ -54,7 +55,7 @@ The server layer is the process supervisor and daemon entrypoint.
 
 ### Responsibility
 
-The communication layer adapts CLI and Telegram I/O to the shared session transport.
+The communication layer adapts CLI, RelayKit and Telegram I/O to the shared session transport.
 
 - Receives Telegram text updates via long polling after a read-only `getWebhookInfo` preflight check (omitting raw payloads from logs).
 - Ignores every message whose sender is not in `allowed_user_ids`, whose sender is unknown, or whose chat is not in `allowed_chat_ids` when that list is set. The check precedes every other action, including `/new`.
@@ -65,6 +66,11 @@ The communication layer adapts CLI and Telegram I/O to the shared session transp
 - Writes user prompts to `message_send.fifo` using non-blocking JSON-line frames (`{"prompt":"..."}\n`) so multiline and >4 KiB prompts preserve exact message boundaries.
 - Tails assistant events from `output.jsonl`: from the beginning for a session it starts, and from the end for a session that is already running. The end of the stream releases subscriber state and typing indicators.
 - Persists conversation-to-session mappings atomically as sorted JSON entries under `${XDG_STATE_HOME:-~/.local/state}/cagent/telegram-mapping.json` without overwriting corrupt snapshots.
+
+### RelayKit command backend
+
+- `server relay-event` accepts one JSONL event and selects an existing session by platform, chat, optional thread and allowed human sender. Unmatched messages produce an empty reply list.
+- The backend locks the session directory, opens its output at the end and sends the prompt through the FIFO. It waits for the matching user turn and returns the first assistant text to the source message. The gateway owns authentication and delivery.
 
 ### Session Transport Contract
 
@@ -116,6 +122,7 @@ The agent layer encapsulates Claude, Codex and ACP runtime behavior behind the s
 - `cron forecast` reads one snapshot of `cron.json` and matches each upcoming minute over 24 hours or seven days. It reports simultaneous starts with local timestamps and UTC offsets. Invalid stored schedules fail the forecast.
 - Reloads `cron.json` every minute and evaluates each expression in the server's local time zone. An invalid stored expression is skipped with a warning.
 - A minute is evaluated at most once, even when the clock is set back. Minutes that pass while the host is suspended are skipped.
+- Optional `[quota_gate]` checks the selected llm-quota binary once per minute with due or pending low-priority jobs. A projection above the threshold defers one run per listed job until a subsequent check permits dispatch. Missing or unusable data allows dispatch. Pending IDs are in memory and removed on job deletion.
 - Each job targets one session: its `session_id`, or `cron-{job_id}` when it has none. The job sends its prompt to a running session, and otherwise starts the session with the prompt as the initial prompt.
 - `agent` falls back to `agent` in `config.toml`, and `cwd` to the working directory of the server.
 - Due jobs run one at a time, and each waits until a started worker accepts prompts, so jobs that share a session do not replace each other's worker.

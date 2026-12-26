@@ -192,6 +192,37 @@ allowed_user_ids = [123456789]
 - The bot uses long polling after a read-only `getWebhookInfo` preflight check (retrying transient failures up to twice without logging raw payloads or message text). If a webhook is active, delete it before starting `cagent`.
 - Conversation mappings are persisted atomically to `${XDG_STATE_HOME:-~/.local/state}/cagent/telegram-mapping.json`. Corrupt files are preserved rather than overwritten.
 
+## RelayKit command backend
+
+Run the gateway under the same account and with the same config and session roots as the server. Start a dedicated session with `cagent session create-session --agent codex --session-id ops`. Add one route per conversation to cagent's `config.toml`.
+
+```toml
+[[relaykit]]
+platform = "telegram"
+chat_id = "-1001234567890"
+thread_id = "20"
+allowed_sender_ids = ["123456789"]
+session_id = "ops"
+```
+
+IDs are strings. Omit `thread_id` to match only unthreaded messages. Each conversation and session must be unique. Allow only trusted senders who may run commands on this machine. All participants in the target chat can see replies. Keep the session exclusive to this route.
+
+Set the following in [RelayKit](https://github.com/conao3/rust-relaykit)'s gateway configuration. Give the gateway sole ownership of polling for this bot token.
+
+```toml
+[backend]
+command = ["cagent", "server", "relay-event"]
+timeout_seconds = 70
+```
+
+The command reads one RelayKit v1 JSON line (up to 1 MiB) and writes one JSON reply. RelayKit provides the Telegram gateway. For Discord or Slack, use a gateway that supplies the same envelope with `platform` set to `discord` or `slack` and delivers the reply in the originating channel and thread. A minimal Slack input looks like this.
+
+```json
+{"version":1,"platform":"slack","update_type":"message","chat":{"id":"C123"},"sender":{"id":"U42","is_bot":false},"message":{"id":"123.4","text":"status"}}
+```
+
+Only matching text messages from human senders reach the session. Ignored events return `{"messages":[]}`. The command waits up to 60 seconds for the prompt in the session log and the first subsequent assistant text, then replies with `reply_to_message_id`. A busy or unavailable session or timeout fails the command. A timeout does not cancel a submitted prompt.
+
 ## Cron jobs
 
 `cagent server start-server` sends the prompt of each job on its schedule. Jobs are stored in `~/.config/cagent/cron.json` (or `$XDG_CONFIG_HOME/cagent/cron.json`), and changes apply from the next minute without a restart:
@@ -216,6 +247,24 @@ The expression has five numeric fields, `minute hour day-of-month month day-of-w
 - Minutes that pass while the server is stopped or the host is suspended are skipped.
 
 An invalid expression exits with `252`. A corrupt `cron.json` returns an error (exit code `255`) instead of being silently overwritten.
+
+### Quota-aware deferral
+
+To gate selected low-priority jobs, add this table to cagent's `config.toml` and restart the server. Use IDs from `cagent cron-job list-cron-jobs` and the exact `Binary` from [llm-quota](https://github.com/conao3/rust-llm-quota).
+
+```toml
+[quota_gate]
+low_priority_job_ids = ["8f3a19c4"]
+binary = "codex.work"
+threshold_percent = 95
+snapshot = "/path/to/usage.json"
+```
+
+Refresh the snapshot with a single usage report or a batch report from `llm-quota --output json usage list-usages`. Omit `snapshot` for a live check via `llm-quota --format json`. On CLI syntax error (252), cagent uses the batch command. Unlisted jobs dispatch before the check. Unavailable data, a 30-second timeout or no usable window allows execution with a warning.
+
+For each active window cagent projects usage at reset as `UsedPercent * (ResetsAt - PeriodStart) / (ObservedAt - PeriodStart)`. When the start is absent, cagent infers it from five-hour, weekly or minute-based period types such as `primary_300m`. At 50% usage halfway through a window, the projection is 100%. A projection strictly above the configured threshold (greater than zero and at most 100) in any matching window defers the listed jobs.
+
+The server checks again each minute, keeping one pending run per job in memory. Deleted jobs and server restarts clear pending runs. Expired windows are ignored. The gate is disabled when the table is absent.
 
 ### Forecast contention
 

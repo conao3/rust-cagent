@@ -9,6 +9,7 @@ use crate::config::AgentDefaults;
 use crate::session::{self, SessionDispatchPlan, fifo, store};
 
 use super::expression::{CronExpression, CronTime};
+use super::quota::Gate;
 use super::storage::{self, CronJob};
 
 const MINUTE: Duration = Duration::from_secs(60);
@@ -38,10 +39,16 @@ fn until_next_minute(time: SystemTime) -> Duration {
 }
 
 /// Selects the jobs for one minute, reporting each invalid stored expression once.
-fn due_jobs(jobs: Vec<CronJob>, time: &CronTime, reported: &mut HashSet<String>) -> Vec<CronJob> {
+fn select_jobs(
+    jobs: Vec<CronJob>,
+    time: &CronTime,
+    reported: &mut HashSet<String>,
+    gate: Option<&Gate>,
+    pending: &HashSet<String>,
+) -> (Vec<CronJob>, Vec<CronJob>) {
     jobs.into_iter()
         .filter(|job| match CronExpression::parse(&job.cron) {
-            Ok(expression) => expression.matches(time),
+            Ok(expression) => expression.matches(time) || pending.contains(&job.id),
             Err(error) => {
                 if reported.insert(job.id.clone()) {
                     tracing::warn!(job_id = %job.id, "skipping cron job: {error}");
@@ -49,7 +56,7 @@ fn due_jobs(jobs: Vec<CronJob>, time: &CronTime, reported: &mut HashSet<String>)
                 false
             }
         })
-        .collect()
+        .partition(|job| gate.is_none_or(|gate| !gate.low_priority_job_ids.contains(&job.id)))
 }
 
 fn dispatch(job: &CronJob, agents: &AgentDefaults) -> anyhow::Result<()> {
@@ -102,7 +109,11 @@ async fn run_dispatcher(
 
 /// Queues the due jobs of every minute from the next one on. Minutes that pass while the host is
 /// suspended are skipped, and a clock set back does not repeat a minute.
-async fn run_clock(due: tokio::sync::mpsc::UnboundedSender<CronJob>) -> anyhow::Result<()> {
+async fn run_clock(
+    gate: Option<Gate>,
+    due: tokio::sync::mpsc::UnboundedSender<CronJob>,
+) -> anyhow::Result<()> {
+    let mut pending = HashSet::new();
     let mut last_minute = epoch_minute(SystemTime::now());
     let mut reported = HashSet::new();
     loop {
@@ -121,15 +132,42 @@ async fn run_clock(due: tokio::sync::mpsc::UnboundedSender<CronJob>) -> anyhow::
             }
         };
         let time = cron_time(&DateTime::<Local>::from(now));
-        for job in due_jobs(jobs, &time, &mut reported) {
-            due.send(job)?;
-        }
+        let (regular, low) = select_jobs(jobs, &time, &mut reported, gate.as_ref(), &pending);
+        enqueue(regular, low, gate.as_ref(), &mut pending, &due).await?;
     }
 }
 
-pub async fn run(agents: AgentDefaults) -> anyhow::Result<()> {
+// Keep one pending run per job. Re-selecting from storage honors deletions.
+async fn enqueue(
+    regular: Vec<CronJob>,
+    low: Vec<CronJob>,
+    gate: Option<&Gate>,
+    pending: &mut HashSet<String>,
+    due: &tokio::sync::mpsc::UnboundedSender<CronJob>,
+) -> anyhow::Result<()> {
+    for job in regular {
+        due.send(job)?;
+    }
+    pending.clear();
+    if !low.is_empty()
+        && let Some(gate) = &gate
+        && gate.defer().await
+    {
+        for job in low {
+            tracing::info!(job_id = %job.id, "cron job deferred by quota gate");
+            pending.insert(job.id);
+        }
+    } else {
+        for job in low {
+            due.send(job)?;
+        }
+    }
+    Ok(())
+}
+
+pub async fn run(agents: AgentDefaults, gate: Option<Gate>) -> anyhow::Result<()> {
     let (due_tx, due_rx) = tokio::sync::mpsc::unbounded_channel();
-    tokio::try_join!(run_clock(due_tx), run_dispatcher(agents, due_rx))?;
+    tokio::try_join!(run_clock(gate, due_tx), run_dispatcher(agents, due_rx))?;
     Ok(())
 }
 
@@ -156,7 +194,7 @@ mod tests {
             .and_then(|date| date.and_hms_opt(9, 30, 5))
             .unwrap();
         let mut reported = HashSet::new();
-        let due = due_jobs(
+        let (due, low) = select_jobs(
             vec![
                 job("due", "30 9 * * 4"),
                 job("other-day", "30 9 * * 5"),
@@ -165,9 +203,76 @@ mod tests {
             ],
             &cron_time(&time),
             &mut reported,
+            None,
+            &HashSet::new(),
         );
+        assert!(low.is_empty());
         assert_eq!(due, [job("due", "30 9 * * 4")]);
         assert_eq!(reported, HashSet::from(["invalid".to_string()]));
+    }
+
+    #[tokio::test]
+    async fn defers_only_low_priority_and_retries_once_between_scheduled_runs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("quota.json");
+        let gate: Gate = toml::from_str(&format!(
+            r#"
+            threshold_percent = 95
+            low_priority_job_ids = ["backup", "removed"]
+            binary = "claude"
+            snapshot = "{}"
+        "#,
+            path.display()
+        ))
+        .unwrap();
+        let now = chrono::Utc::now();
+        let snapshot = |used| {
+            std::fs::write(&path, serde_json::json!({
+            "ObservedAt":now.to_rfc3339(), "Binary":"claude", "Windows":[{
+                "UsedPercent":used, "PeriodStart":(now-chrono::Duration::hours(1)).to_rfc3339(),
+                "ResetsAt":(now+chrono::Duration::hours(1)).to_rfc3339()
+            }]
+        }).to_string()).unwrap()
+        };
+        let mut pending = HashSet::new();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut time = cron_time(&now);
+        time.minute = 0;
+        let backup = job("backup", "0 * * * *");
+        let normal = job("urgent", "0 * * * *");
+        snapshot(60);
+        for _ in 0..2 {
+            let (regular, low) = select_jobs(
+                vec![backup.clone(), normal.clone(), job("removed", "* * * * *")],
+                &time,
+                &mut HashSet::new(),
+                Some(&gate),
+                &pending,
+            );
+            enqueue(regular, low, Some(&gate), &mut pending, &tx)
+                .await
+                .unwrap();
+            assert_eq!(rx.try_recv().unwrap(), normal);
+            assert!(rx.try_recv().is_err());
+            assert_eq!(pending.len(), 2);
+        }
+        time.minute = 1;
+        snapshot(20);
+        let (regular, low) = select_jobs(
+            vec![backup.clone(), normal],
+            &time,
+            &mut HashSet::new(),
+            Some(&gate),
+            &pending,
+        );
+        enqueue(regular, low, Some(&gate), &mut pending, &tx)
+            .await
+            .unwrap();
+        assert_eq!(rx.try_recv().unwrap(), backup);
+        assert!(rx.try_recv().is_err());
+        assert!(pending.is_empty());
+        std::fs::write(path, "invalid report").unwrap();
+        assert!(!gate.defer().await);
     }
 
     #[test]

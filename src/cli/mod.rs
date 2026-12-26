@@ -47,6 +47,8 @@ enum Command {
 
 #[derive(Subcommand)]
 enum ServerCommand {
+    /// Handle one RelayKit v1 event on stdin and write a JSON reply
+    RelayEvent,
     /// Run the server in the foreground (Unix socket API, cron scheduler, and Telegram bot if
     /// configured) until interrupted
     #[command(name = "start-server")]
@@ -466,6 +468,13 @@ async fn run() -> Result<()> {
     tracing::debug!("parsed CLI command");
 
     let (name, value) = match cli.command {
+        Command::Server(ServerCommand::RelayEvent) => {
+            let config = crate::config::load().map_err(failed)?;
+            crate::relaykit::run(&config.relaykit)
+                .await
+                .map_err(failed)?;
+            return Ok(());
+        }
         Command::Server(ServerCommand::Start) => {
             crate::server::run_server().await.map_err(failed)?;
             return Ok(());

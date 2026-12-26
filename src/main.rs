@@ -5,6 +5,7 @@ mod config_dir;
 mod cron;
 #[cfg(test)]
 mod proof_vectors;
+mod relaykit;
 mod server;
 mod session;
 mod state_dir;
